@@ -124,16 +124,15 @@ class ReceiverService : Service() {
         val chunk = 1024 * frame
         val min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
 
-        // Build the track with a modest buffer; we'll shrink/grow it at runtime.
         val t = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
             .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
             .setBufferSizeInBytes(min * 4)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)  // <-- re-enabled
             .build()
 
-        // Start small: 2 * min, then adapt.
         val minFrames = maxOf(min / frame, 1)
         var targetFrames = minFrames * 2
         if (targetFrames > t.bufferCapacityInFrames) targetFrames = t.bufferCapacityInFrames
@@ -150,7 +149,6 @@ class ReceiverService : Service() {
         var lastUnder = 0
         var goodStreak = 0
         try {
-            // Small pre-roll: 2 chunks, not 4.
             t.write(ByteArray(chunk * 2), 0, chunk * 2)
             t.play()
             while (true) {
@@ -164,7 +162,6 @@ class ReceiverService : Service() {
 
                 val u = t.underrunCount
                 if (u != lastUnder) {
-                    // Glitch: grow buffer by one chunk (frames)
                     lastUnder = u
                     goodStreak = 0
                     val current = t.bufferSizeInFrames
@@ -172,7 +169,6 @@ class ReceiverService : Service() {
                     if (grown > current) t.setBufferSizeInFrames(grown)
                     Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms (grew)"
                 } else {
-                    // No glitch: shrink after a good streak.
                     goodStreak++
                     if (goodStreak > 8) {
                         goodStreak = 0
