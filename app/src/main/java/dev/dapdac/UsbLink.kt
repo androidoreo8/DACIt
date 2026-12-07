@@ -8,7 +8,6 @@ import java.io.IOException
 import java.io.OutputStream
 import kotlin.concurrent.thread
 
-/** Source-phone side of the USB cable: switches the DAP into Android Open Accessory mode and writes to it. */
 object UsbLink {
     private const val ACT = "dev.dapdac.USB_PERM"
     private fun isAcc(d: UsbDevice) = d.vendorId == 0x18D1 && (d.productId == 0x2D00 || d.productId == 0x2D01)
@@ -67,18 +66,32 @@ object UsbLink {
 
     fun open(ctx: Context, name: String): OutputStream? {
         val um = ctx.getSystemService(UsbManager::class.java)
-        val d = um.deviceList[name] ?: return null
-        val c = um.openDevice(d) ?: return null
+        val d = um.deviceList[name] ?: run {
+            Bus.txStatus = "USB device $name not found"
+            return null
+        }
+        val c = um.openDevice(d) ?: run {
+            Bus.txStatus = "Failed to open USB device $name"
+            return null
+        }
         for (i in 0 until d.interfaceCount) {
             val itf = d.getInterface(i)
+            if (!c.claimInterface(itf, true)) {
+                Bus.txStatus = "claimInterface $i failed"
+                continue
+            }
             for (j in 0 until itf.endpointCount) {
                 val e = itf.getEndpoint(j)
                 if (e.type == UsbConstants.USB_ENDPOINT_XFER_BULK && e.direction == UsbConstants.USB_DIR_OUT) {
-                    c.claimInterface(itf, true); return UsbOut(c, e)
+                    Bus.txStatus = "Using itf $i ep $j (max packet ${e.maxPacketSize})"
+                    return UsbOut(c, e)
                 }
             }
+            c.releaseInterface(itf)
         }
-        c.close(); return null
+        c.close()
+        Bus.txStatus = "No bulk OUT endpoint found on $name"
+        return null
     }
 }
 
