@@ -1,18 +1,27 @@
-plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
-android {
-    namespace = "dev.dapdac"
-    compileSdk = 34
-    defaultConfig { applicationId = "dev.dapdac"; minSdk = 29; targetSdk = 34; versionCode = 4; versionName = "0.4" }
-    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
-    kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
-    composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
-}
-dependencies {
-    implementation(platform("androidx.compose:compose-bom:2024.06.00"))
-    implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.ui:ui")
-    implementation("androidx.activity:activity-compose:1.9.0")
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("com.google.zxing:core:3.5.3")
-}
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.7, cache: true }
+      - run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Rename APK to DACIt0.4.apk
+        if: success()
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/debug/app-debug.apk out/DACIt0.4.apk
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: DACIt0.4.apk
+          path: out/DACIt0.4.apk
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          path: "**/build/reports/**"
