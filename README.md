@@ -1,1 +1,1 @@
-DACIt 0.3 - Receiver on the DAP, Sender on the source phone; USB cable (accessory mode) or network.
+DACIt 0.3 (True 0.3) - Adding more WiFi transports.
