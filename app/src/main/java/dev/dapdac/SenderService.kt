@@ -45,10 +45,13 @@ class SenderService : Service() {
                 .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build())
             .setBufferSizeInBytes(chunk * 8).build()
         var end = "Stopped"
-        var o: OutputStream? = null
+        var out: OutputStream? = null
         try {
-            o = if (usb != null) (UsbLink.open(this, usb) ?: throw IOException("usb"))
-                else Socket(host, PORT).also { it.tcpNoDelay = true }.getOutputStream()
+            val o: OutputStream = if (usb != null)
+                (UsbLink.open(this, usb) ?: throw IOException("usb"))
+            else
+                Socket(host, PORT).also { it.tcpNoDelay = true }.getOutputStream()
+            out = o
             o.write(ByteBuffer.allocate(12).putInt(MAGIC).putInt(rate).putInt(2).array())
             Bus.txStatus = if (usb != null) "Streaming over USB cable" else "Streaming to $host"
             rec.startRecording()
@@ -62,8 +65,12 @@ class SenderService : Service() {
                     java.util.Arrays.fill(buf, 0); o.write(buf, 0, chunk); last = now
                 } else Thread.sleep(1)
             }
-        } catch (e: Exception) { if (running) end = "Couldn't reach the receiver" }
-        finally { try { o?.close() } catch (_: Exception) {}; rec.release(); mp.stop(); Bus.txStatus = end }
+        } catch (e: Exception) {
+            if (running) end = "Couldn't reach the receiver"
+        } finally {
+            try { out?.close() } catch (_: Exception) {}
+            rec.release(); mp.stop(); Bus.txStatus = end
+        }
     }
 
     override fun onDestroy() {
