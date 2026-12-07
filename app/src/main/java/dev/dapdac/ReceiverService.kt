@@ -26,7 +26,10 @@ class ReceiverService : Service() {
             thread { discoveryLoop() }
             thread { loop() }
         }
-        i?.getParcelableExtra<UsbAccessory>("acc")?.let { acc -> thread { usbLoop(acc) } }
+        i?.getParcelableExtra<UsbAccessory>("acc")?.let { acc ->
+            Bus.rxStatus = "USB accessory attached, opening..."
+            thread { usbLoop(acc) }
+        }
         return START_STICKY
     }
 
@@ -61,15 +64,23 @@ class ReceiverService : Service() {
     }
 
     private fun usbLoop(acc: UsbAccessory) {
-        val pfd = getSystemService(UsbManager::class.java).openAccessory(acc) ?: return
+        val pfd = getSystemService(UsbManager::class.java).openAccessory(acc) ?: run {
+            Bus.rxStatus = "Failed to open USB accessory"
+            return
+        }
         try {
             pfd.use {
                 val d = DataInputStream(FileInputStream(it.fileDescriptor).buffered(16384))
-                if (d.readInt() != MAGIC) return
+                if (d.readInt() != MAGIC) {
+                    Bus.rxStatus = "USB: bad magic, not our stream"
+                    return
+                }
                 Bus.rxStatus = "Playing over USB cable"
                 play(d, d.readInt(), d.readInt())
             }
-        } catch (e: Exception) {}
+        } catch (e: Exception) {
+            Bus.rxStatus = "USB error: ${e.message ?: e::class.simpleName}"
+        }
         Bus.rxStatus = "Waiting for a sender…"
     }
 
