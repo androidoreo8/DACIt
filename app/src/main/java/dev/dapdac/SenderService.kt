@@ -117,28 +117,32 @@ class SenderService : Service() {
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build())
             .setBufferSizeInBytes(chunk * 16).build()
+
         var socket: Socket? = null
-        var out: OutputStream? = null
+        var outStream: OutputStream? = null
         var inp: InputStream? = null
         var readerThread: Thread? = null
         try {
             if (transport == Transport.USB) {
-                out = UsbLink.open(this, usb ?: throw IOException("usb")) ?: throw IOException("usb")
-                inp = null
+                outStream = UsbLink.open(this, usb ?: throw IOException("usb")) ?: throw IOException("usb")
             } else {
                 val s = Socket(host, PORT)
                 s.tcpNoDelay = true
                 socket = s
-                out = s.getOutputStream()
+                outStream = s.getOutputStream()
                 inp = s.getInputStream()
             }
-            out.write(ByteBuffer.allocate(12).putInt(MAGIC).putInt(rate).putInt(2).array())
+
+            // Non-null local handle: all writes below go through `o`
+            val o: OutputStream = outStream ?: throw IOException("no output stream")
+            o.write(ByteBuffer.allocate(12).putInt(MAGIC).putInt(rate).putInt(2).array())
             Bus.txStatus = when (transport) {
                 Transport.USB -> "Streaming over USB cable"
                 Transport.NETWORK -> "Streaming to $host"
                 Transport.DIRECT -> "Streaming over Wi-Fi Direct ($host)"
                 Transport.HOTSPOT -> "Streaming over hotspot ($host)"
             }
+
             if (inp != null) {
                 val input = inp
                 readerThread = thread(name = "cmd-reader") {
@@ -152,14 +156,15 @@ class SenderService : Service() {
                     }
                 }
             }
+
             rec.startRecording()
             val buf = ByteArray(chunk)
             while (running) {
                 val n = rec.read(buf, 0, chunk)
-                if (n > 0) out.write(buf, 0, n)
+                if (n > 0) o.write(buf, 0, n)
             }
         } finally {
-            try { out?.close() } catch (_: Exception) {}
+            try { outStream?.close() } catch (_: Exception) {}
             try { inp?.close() } catch (_: Exception) {}
             try { socket?.close() } catch (_: Exception) {}
             readerThread?.interrupt()
