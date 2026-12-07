@@ -30,7 +30,7 @@ class ReceiverService : Service() {
             running = true
             Bus.rxOn = true
             Bus.rxStatus = "USB accessory received"
-            thread { usbLoop(acc) }
+            thread { usbLoopRetry(acc) }
             return START_STICKY
         }
         if (!running) {
@@ -75,26 +75,38 @@ class ReceiverService : Service() {
         if (Bus.rxStatus.startsWith("Waiting for a sender")) Bus.rxStatus = "Network listener stopped"
     }
 
-    private fun usbLoop(acc: UsbAccessory) {
+    /** USB: reopen the accessory up to 3 times if the cable nudges. */
+    private fun usbLoopRetry(acc: UsbAccessory) {
+        var attempt = 0
+        while (running && attempt < 3) {
+            attempt++
+            try {
+                usbOnce(acc)
+                break  // clean exit (user stopped)
+            } catch (e: Exception) {
+                if (!running) break
+                Bus.rxStatus = "USB error: ${e.message ?: "unknown"} — retrying (${attempt}/3)"
+                Thread.sleep(500)
+            }
+        }
+        Bus.rxStatus = "Waiting for a sender…"
+    }
+
+    private fun usbOnce(acc: UsbAccessory) {
         val pfd = getSystemService(UsbManager::class.java).openAccessory(acc) ?: run {
             Bus.rxStatus = "Failed to open USB accessory"
             return
         }
-        try {
-            pfd.use {
-                val d = DataInputStream(FileInputStream(it.fileDescriptor).buffered(16384))
-                Bus.rxStatus = "USB open, waiting for header…"
-                if (d.readInt() != MAGIC) {
-                    Bus.rxStatus = "USB: bad magic, not our stream"
-                    return
-                }
-                Bus.rxStatus = "Playing over USB cable"
-                play(d, d.readInt(), d.readInt())
+        pfd.use {
+            val d = DataInputStream(FileInputStream(it.fileDescriptor).buffered(16384))
+            Bus.rxStatus = "USB open, waiting for header…"
+            if (d.readInt() != MAGIC) {
+                Bus.rxStatus = "USB: bad magic, not our stream"
+                return
             }
-        } catch (e: Exception) {
-            Bus.rxStatus = "USB error: ${e.message ?: e::class.simpleName}"
+            Bus.rxStatus = "Playing over USB cable"
+            play(d, d.readInt(), d.readInt())
         }
-        Bus.rxStatus = "Waiting for a sender…"
     }
 
     private fun play(d: DataInputStream, rate: Int, ch: Int) {
@@ -111,6 +123,7 @@ class ReceiverService : Service() {
             .setBufferSizeInBytes(maxOf(min * 12, chunk * 8))
             .build()
         val buf = ByteArray(chunk)
+        var lastUnder = 0
         try {
             t.write(ByteArray(chunk * 4), 0, chunk * 4)
             t.play()
@@ -122,6 +135,11 @@ class ReceiverService : Service() {
                     got += n
                 }
                 t.write(buf, 0, chunk)
+                val u = t.underrunCount
+                if (u != lastUnder) {
+                    lastUnder = u
+                    Bus.rxStatus = "Playing: $rate Hz, $ch ch · $u underruns"
+                }
             }
         } catch (e: java.io.EOFException) {
         } finally { t.stop(); t.release() }
