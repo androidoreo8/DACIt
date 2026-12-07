@@ -23,6 +23,7 @@ class SenderService : Service() {
         val host = i.getStringExtra("host"); val usb = i.getStringExtra("usb")
         val mp = getSystemService(MediaProjectionManager::class.java)
             .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra<Intent>("data")!!)
+        // NOTE: muting the source speaker also mutes the captured stream — Android limitation.
         if (i.getBooleanExtra("mute", true)) {
             val am = getSystemService(AudioManager::class.java)
             prevVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -61,7 +62,7 @@ class SenderService : Service() {
                 val n = rec.read(buf, 0, chunk, AudioRecord.READ_NON_BLOCKING)
                 val now = System.nanoTime()
                 if (n > 0) { o.write(buf, 0, n); last = now }
-                else if (now - last > 10_000_000L) { // nothing playing: steady silence so the DAC never starves
+                else if (now - last > 10_000_000L) {
                     java.util.Arrays.fill(buf, 0); o.write(buf, 0, chunk); last = now
                 } else Thread.sleep(1)
             }
