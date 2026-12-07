@@ -5,9 +5,8 @@ import androidx.compose.runtime.*
 
 const val PORT = 7345
 const val DISCO_PORT = 7346
-const val MAGIC = 0x44414331 // header: MAGIC, sampleRate, channels (big-endian ints), then PCM16LE
+const val MAGIC = 0x44414331
 
-/** Which transport the sender should use. */
 enum class Transport { USB, NETWORK, DIRECT, HOTSPOT }
 
 object Bus {
@@ -24,8 +23,15 @@ object Bus {
     var directHost by mutableStateOf("")
     var hotspotHost by mutableStateOf("")
 
-    // The transport is the single source of truth. `usb` is a convenience alias
-    // so older UI code that reads/writes `Bus.usb` keeps working.
+    // Hotspot credentials (filled by HotspotHelper)
+    var hotspotSsid by mutableStateOf("")
+    var hotspotPass by mutableStateOf("")
+    var hotspotIp by mutableStateOf("")
+
+    // Optional custom SSID/password for Android 13+ only
+    var customSsid by mutableStateOf("")
+    var customPass by mutableStateOf("")
+
     var transport by mutableStateOf(Transport.USB)
     var usb: Boolean
         get() = transport == Transport.USB
