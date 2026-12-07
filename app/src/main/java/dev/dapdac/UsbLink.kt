@@ -29,18 +29,40 @@ object UsbLink {
     /** AOA handshake. Calls done with the re-enumerated accessory-mode device, or null on failure. */
     fun toAccessory(ctx: Context, d: UsbDevice, done: (UsbDevice?) -> Unit) = thread {
         val um = ctx.getSystemService(UsbManager::class.java)
-        if (isAcc(d)) return@thread done(d)
-        val c = um.openDevice(d) ?: return@thread done(null)
+        if (isAcc(d)) {
+            Bus.txStatus = "Device is already in accessory mode"
+            return@thread done(d)
+        }
+        Bus.txStatus = "Opening device for AOA handshake..."
+        val c = um.openDevice(d) ?: run {
+            Bus.txStatus = "Failed to open USB device"
+            return@thread done(null)
+        }
         val v = ByteArray(2)
-        if (c.controlTransfer(0xC0, 51, 0, 0, v, 2, 1000) < 2 || v[0].toInt() < 1) { c.close(); return@thread done(null) }
+        val protocol = c.controlTransfer(0xC0, 51, 0, 0, v, 2, 1000)
+        if (protocol < 2 || v[0].toInt() < 1) {
+            Bus.txStatus = "Device does not support AOA (protocol: ${v[0]})"
+            c.close()
+            return@thread done(null)
+        }
+        Bus.txStatus = "AOA supported (v${v[0]}). Sending strings..."
         listOf("DapDac", "DAC", "Audio DAC", "1", "", "1").forEachIndexed { i, s ->
-            val b = (s + "\u0000").toByteArray(); c.controlTransfer(0x40, 52, 0, i, b, b.size, 1000)
+            val b = (s + "\u0000").toByteArray()
+            c.controlTransfer(0x40, 52, 0, i, b, b.size, 1000)
         }
-        c.controlTransfer(0x40, 53, 0, 0, null, 0, 1000); c.close()
-        repeat(30) {
+        Bus.txStatus = "Sending ACCESSORY_START..."
+        c.controlTransfer(0x40, 53, 0, 0, null, 0, 1000)
+        c.close()
+        Bus.txStatus = "Waiting for device to re-enumerate..."
+        repeat(50) {
             Thread.sleep(200)
-            um.deviceList.values.firstOrNull { isAcc(it) }?.let { return@thread done(it) }
+            um.deviceList.values.firstOrNull { isAcc(it) }?.let {
+                Bus.txStatus = "Found accessory-mode device"
+                return@thread done(it)
+            }
         }
+        val actual = um.deviceList.values.joinToString { "VID=${it.vendorId.toString(16)} PID=${it.productId.toString(16)}" }
+        Bus.txStatus = "Timeout. Devices: ${actual.ifEmpty { "none" }}"
         done(null)
     }
 
