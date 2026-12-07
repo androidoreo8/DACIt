@@ -19,6 +19,7 @@ class SenderService : Service() {
 
     override fun onStartCommand(i: Intent, f: Int, id: Int): Int {
         goForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION, "Streaming to receiver")
+        val transport = runCatching { Transport.valueOf(i.getStringExtra("transport") ?: "USB") }.getOrDefault(Transport.USB)
         val host = i.getStringExtra("host"); val usb = i.getStringExtra("usb")
         val mp = getSystemService(MediaProjectionManager::class.java)
             .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra<Intent>("data")!!)
@@ -28,11 +29,11 @@ class SenderService : Service() {
             am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
         }
         running = true; Bus.txOn = true; Bus.txStatus = "Connecting…"
-        thread { stream(mp, host, usb); stopSelf() }
+        thread { stream(mp, transport, host, usb); stopSelf() }
         return START_NOT_STICKY
     }
 
-    private fun stream(mp: MediaProjection, host: String?, usb: String?) {
+    private fun stream(mp: MediaProjection, transport: Transport, host: String?, usb: String?) {
         val rate = 48000
         val chunk = 1024 * 4
         val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
@@ -46,13 +47,18 @@ class SenderService : Service() {
         var end = "Stopped"
         var out: OutputStream? = null
         try {
-            val o: OutputStream = if (usb != null)
-                (UsbLink.open(this, usb) ?: throw IOException("usb"))
+            val o: OutputStream = if (transport == Transport.USB)
+                (UsbLink.open(this, usb ?: throw IOException("usb")) ?: throw IOException("usb"))
             else
                 Socket(host, PORT).also { it.tcpNoDelay = true }.getOutputStream()
             out = o
             o.write(ByteBuffer.allocate(12).putInt(MAGIC).putInt(rate).putInt(2).array())
-            Bus.txStatus = if (usb != null) "Streaming over USB cable" else "Streaming to $host"
+            Bus.txStatus = when (transport) {
+                Transport.USB -> "Streaming over USB cable"
+                Transport.NETWORK -> "Streaming to $host"
+                Transport.DIRECT -> "Streaming over Wi-Fi Direct ($host)"
+                Transport.HOTSPOT -> "Streaming over hotspot ($host)"
+            }
             rec.startRecording()
             val buf = ByteArray(chunk)
             while (running) {
