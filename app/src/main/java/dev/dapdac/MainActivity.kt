@@ -303,4 +303,85 @@ class MainActivity : ComponentActivity() {
                     OutlinedButton({ act.scan() }) { Text("Scan for receivers") }
                 }
                 Transport.DIRECT -> {
-                   
+                    Text("Tap Start streaming. The sender will discover and join the DAP's Wi-Fi Direct group.",
+                        style = MaterialTheme.typography.bodySmall)
+                    if (Bus.directHost.isNotBlank())
+                        Text("Connected: ${Bus.directHost}", style = MaterialTheme.typography.bodyMedium)
+                }
+                Transport.HOTSPOT -> {
+                    Text("On the DAP, tap Start hotspot. Point this phone's camera at the QR on the DAP to join, then type the IP below.",
+                        style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(Bus.hotspotHost, { Bus.hotspotHost = it }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth(), label = { Text("DAP hotspot IP") })
+                }
+            }
+        }
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Mute phone speaker", style = MaterialTheme.typography.titleMedium)
+            Text("DAC also mutes — Android limitation", style = MaterialTheme.typography.bodySmall)
+        }
+        Switch(Bus.mute, { Bus.mute = it })
+    }
+    val canStart = when (Bus.transport) {
+        Transport.USB -> Bus.usbSel.isNotBlank()
+        Transport.NETWORK -> Bus.target.isNotBlank()
+        Transport.DIRECT -> true
+        Transport.HOTSPOT -> Bus.hotspotHost.isNotBlank()
+    }
+    ToggleButton(Bus.txOn, "Streaming — tap to stop", "Start streaming", canStart) { act.toggleSender() }
+    OutlinedButton({ act.openBatterySettings() }, Modifier.fillMaxWidth()) {
+        Text("Battery settings (whitelist DACIt)")
+    }
+}
+
+@Composable
+fun QrDialog(ssid: String, pass: String, onClose: () -> Unit) {
+    if (ssid.isBlank() || pass.isBlank()) {
+        Dialog(onDismissRequest = onClose) {
+            Card {
+                Column(Modifier.padding(24.dp)) {
+                    Text("Hotspot credentials are empty. Start the hotspot first.")
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = onClose) { Text("Close") }
+                }
+            }
+        }
+        return
+    }
+    val payload = "WIFI:T:WPA;S:$ssid;P:$pass;;"
+    val bitmap = remember(payload) { generateQr(payload) }
+    Dialog(onDismissRequest = onClose) {
+        Card {
+            Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("Scan with the system camera", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(12.dp))
+                bitmap?.let {
+                    Image(it.asImageBitmap(), contentDescription = "Wi-Fi QR", modifier = Modifier.size(320.dp))
+                } ?: Text("Could not generate QR")
+                Spacer(Modifier.height(8.dp))
+                Text("SSID: $ssid", style = MaterialTheme.typography.bodyMedium)
+                Text("Password: $pass", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = onClose) { Text("Close") }
+            }
+        }
+    }
+}
+
+private fun generateQr(text: String, size: Int = 640): Bitmap? {
+    return try {
+        val hints = mapOf(
+            EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
+            EncodeHintType.MARGIN to 1,
+            EncodeHintType.CHARACTER_SET to "UTF-8"
+        )
+        val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        for (x in 0 until size) for (y in 0 until size) {
+            bmp.setPixel(x, y, if (matrix.get(x, y)) 0xFF000000.toInt() else 0xFFFFFFFF.toInt())
+        }
+        bmp
+    } catch (e: Exception) { null }
+}
