@@ -1,5 +1,7 @@
 package dev.dapdac
 
+import android.app.AlarmManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -11,6 +13,7 @@ import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.SystemClock
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -68,6 +71,25 @@ class SenderService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Best-effort restart when the user swipes the app from recents.
+        // Note: MediaProjection token is already consumed, so the restarted
+        // service won't be able to capture audio. This keeps the notification
+        // alive but the stream will need to be restarted from the UI.
+        val restartIntent = Intent(applicationContext, this::class.java)
+        val pendingIntent = PendingIntent.getService(
+            this, 2, restartIntent,
+            PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val alarmManager = getSystemService(AlarmManager::class.java)
+        alarmManager.set(
+            AlarmManager.ELAPSED_REALTIME,
+            SystemClock.elapsedRealtime() + 100,
+            pendingIntent
+        )
+        super.onTaskRemoved(rootIntent)
+    }
+
     private fun attachMuteEffect(sessionId: Int, pkg: String) {
         try {
             muteEffect?.release()
@@ -109,12 +131,10 @@ class SenderService : Service() {
     private fun streamOnce(mp: MediaProjection, transport: Transport, host: String?, usb: String?) {
         val rate = 48000
         val chunk = 1024 * 4
-        // Trimmed usage list: only MEDIA and GAME, no USAGE_UNKNOWN.
         val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
             .build()
-        // Smaller capture buffer: chunk * 2 (~42 ms of stereo 16-bit).
         val rec = AudioRecord.Builder().setAudioPlaybackCaptureConfig(cfg)
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build())
