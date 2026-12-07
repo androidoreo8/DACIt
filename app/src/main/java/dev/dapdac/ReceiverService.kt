@@ -9,6 +9,7 @@ import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import java.io.DataInputStream
 import java.io.FileInputStream
+import java.io.OutputStream
 import java.net.*
 import kotlin.concurrent.thread
 
@@ -16,7 +17,14 @@ class ReceiverService : Service() {
     @Volatile private var running = false
     private var server: ServerSocket? = null
     private var disco: DatagramSocket? = null
+    @Volatile private var commandOut: OutputStream? = null
+
     override fun onBind(i: Intent?) = null
+
+    fun sendCommand(cmd: Int) {
+        val o = commandOut ?: return
+        try { o.write(cmd); o.flush() } catch (_: Exception) {}
+    }
 
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
         goForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK, "Receiver running")
@@ -30,7 +38,7 @@ class ReceiverService : Service() {
             running = true
             Bus.rxOn = true
             Bus.rxStatus = "USB accessory received"
-            thread { usbLoop(acc) }
+            thread { usbLoopRetry(acc) }
             return START_STICKY
         }
         if (!running) {
@@ -67,52 +75,81 @@ class ReceiverService : Service() {
                     s.tcpNoDelay = true
                     val d = DataInputStream(s.getInputStream().buffered(65536))
                     if (d.readInt() != MAGIC) return@use
+                    commandOut = s.getOutputStream()
                     Bus.rxStatus = "Playing from ${s.inetAddress.hostAddress}"
                     play(d, d.readInt(), d.readInt())
                 }
             } catch (e: Exception) { if (!running) break }
         }
+        commandOut = null
         if (Bus.rxStatus.startsWith("Waiting for a sender")) Bus.rxStatus = "Network listener stopped"
     }
 
-    private fun usbLoop(acc: UsbAccessory) {
-        val pfd = getSystemService(UsbManager::class.java).openAccessory(acc) ?: run {
-            Bus.rxStatus = "Failed to open USB accessory"
-            return
-        }
-        try {
-            pfd.use {
-                val d = DataInputStream(FileInputStream(it.fileDescriptor).buffered(16384))
-                Bus.rxStatus = "USB open, waiting for header…"
-                if (d.readInt() != MAGIC) {
-                    Bus.rxStatus = "USB: bad magic, not our stream"
-                    return
-                }
-                Bus.rxStatus = "Playing over USB cable"
-                play(d, d.readInt(), d.readInt())
+    private fun usbLoopRetry(acc: UsbAccessory) {
+        var attempt = 0
+        while (running && attempt < 3) {
+            attempt++
+            try { usbOnce(acc); break }
+            catch (e: Exception) {
+                if (!running) break
+                Bus.rxStatus = "USB error: ${e.message ?: "unknown"} — retrying (${attempt}/3)"
+                Thread.sleep(500)
             }
-        } catch (e: Exception) {
-            Bus.rxStatus = "USB error: ${e.message ?: e::class.simpleName}"
         }
         Bus.rxStatus = "Waiting for a sender…"
     }
 
+    private fun usbOnce(acc: UsbAccessory) {
+        val pfd = getSystemService(UsbManager::class.java).openAccessory(acc) ?: run {
+            Bus.rxStatus = "Failed to open USB accessory"
+            return
+        }
+        pfd.use {
+            val stream = FileInputStream(it.fileDescriptor)
+            val d = DataInputStream(stream.buffered(16384))
+            Bus.rxStatus = "USB open, waiting for header…"
+            if (d.readInt() != MAGIC) {
+                Bus.rxStatus = "USB: bad magic, not our stream"
+                return
+            }
+            commandOut = null
+            Bus.rxStatus = "Playing over USB cable"
+            play(d, d.readInt(), d.readInt())
+        }
+    }
+
     private fun play(d: DataInputStream, rate: Int, ch: Int) {
-        Bus.rxStatus = "Playing: $rate Hz, $ch ch"
         val mask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val frame = 2 * ch
         val chunk = 1024 * frame
         val min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
+
         val t = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
             .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-            .setBufferSizeInBytes(maxOf(min * 12, chunk * 8))
+            .setBufferSizeInBytes(min * 4)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)  // <-- re-enabled
             .build()
+
+        val minFrames = maxOf(min / frame, 1)
+        var targetFrames = minFrames * 2
+        if (targetFrames > t.bufferCapacityInFrames) targetFrames = t.bufferCapacityInFrames
+        t.setBufferSizeInFrames(targetFrames)
+
+        fun latencyMs(): Int {
+            val frames = t.bufferSizeInFrames
+            return (frames.toLong() * 1000 / rate).toInt()
+        }
+
+        Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms"
+
         val buf = ByteArray(chunk)
+        var lastUnder = 0
+        var goodStreak = 0
         try {
-            t.write(ByteArray(chunk * 4), 0, chunk * 4)
+            t.write(ByteArray(chunk * 2), 0, chunk * 2)
             t.play()
             while (true) {
                 var got = 0
@@ -122,6 +159,27 @@ class ReceiverService : Service() {
                     got += n
                 }
                 t.write(buf, 0, chunk)
+
+                val u = t.underrunCount
+                if (u != lastUnder) {
+                    lastUnder = u
+                    goodStreak = 0
+                    val current = t.bufferSizeInFrames
+                    val grown = minOf(current + (chunk / frame), t.bufferCapacityInFrames)
+                    if (grown > current) t.setBufferSizeInFrames(grown)
+                    Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms (grew)"
+                } else {
+                    goodStreak++
+                    if (goodStreak > 8) {
+                        goodStreak = 0
+                        val current = t.bufferSizeInFrames
+                        val smaller = maxOf(current - (chunk / frame), minFrames)
+                        if (smaller < current) {
+                            t.setBufferSizeInFrames(smaller)
+                            Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms"
+                        }
+                    }
+                }
             }
         } catch (e: java.io.EOFException) {
         } finally { t.stop(); t.release() }
@@ -129,6 +187,6 @@ class ReceiverService : Service() {
 
     override fun onDestroy() {
         running = false; Bus.rxOn = false; Bus.rxStatus = "Stopped"
-        server?.close(); disco?.close()
+        server?.close(); disco?.close(); commandOut = null
     }
 }
