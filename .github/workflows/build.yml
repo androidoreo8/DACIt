@@ -8,7 +8,22 @@ jobs:
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: 8.7 }
-      - run: gradle assembleDebug
+        with: { gradle-version: 8.7, cache: true }
+      - run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Package APK as DACIt0.3.apk.zip
+        if: success()
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/debug/app-debug.apk out/DACIt0.3.apk
+          cd out
+          zip -r DACIt0.3.apk.zip DACIt0.3.apk
       - uses: actions/upload-artifact@v4
-        with: { name: DapDac-apk, path: app/build/outputs/apk/debug/app-debug.apk }
+        if: success()
+        with:
+          name: DACIt0.3.apk.zip
+          path: out/DACIt0.3.apk.zip
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: DapDac-build-logs
+          path: "**/build/reports/**"
