@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjectionManager
@@ -14,6 +15,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -22,8 +24,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 
 class MainActivity : ComponentActivity() {
     private val projection = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
@@ -43,6 +51,9 @@ class MainActivity : ComponentActivity() {
             startForegroundService(intent)
         }
     }
+
+    // Controls the QR dialog
+    private var showQr by mutableStateOf(false)
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -92,7 +103,6 @@ class MainActivity : ComponentActivity() {
     private fun launchProjection() =
         projection.launch(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
 
-    // ----- Receiver (DAP) toggles -----
     fun toggleReceiver() {
         val i = Intent(this, ReceiverService::class.java)
         if (Bus.rxOn) {
@@ -131,7 +141,9 @@ class MainActivity : ComponentActivity() {
         Toast.makeText(this, "Hotspot info copied", Toast.LENGTH_SHORT).show()
     }
 
-    // ----- Sender toggles -----
+    fun openQr() { showQr = true }
+    fun closeQr() { showQr = false }
+
     fun toggleSender() {
         if (Bus.txOn) {
             Bus.txOn = false
@@ -184,6 +196,7 @@ class MainActivity : ComponentActivity() {
                 if (role == 0) ReceiverScreen(act) else SenderScreen(act)
             }
         }
+        if (act.showQr) QrDialog(Bus.hotspotSsid, Bus.hotspotPass, onClose = { act.closeQr() })
     }
 }
 
@@ -260,8 +273,13 @@ class MainActivity : ComponentActivity() {
                 Text("IP: ${Bus.hotspotIp}", style = MaterialTheme.typography.bodyMedium)
                 Text("SSID: ${Bus.hotspotSsid}", style = MaterialTheme.typography.bodyMedium)
                 Text("Password: ${Bus.hotspotPass}", style = MaterialTheme.typography.bodyMedium)
-                OutlinedButton({ act.copyHotspotInfo() }, Modifier.fillMaxWidth()) {
-                    Text("Copy hotspot info")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton({ act.openQr() }, Modifier.weight(1f)) {
+                        Text("Show QR")
+                    }
+                    OutlinedButton({ act.copyHotspotInfo() }, Modifier.weight(1f)) {
+                        Text("Copy info")
+                    }
                 }
             }
         }
@@ -306,8 +324,7 @@ class MainActivity : ComponentActivity() {
                         Text("Connected: ${Bus.directHost}", style = MaterialTheme.typography.bodyMedium)
                 }
                 Transport.HOTSPOT -> {
-                    Text("On the DAP, tap Start hotspot, then Copy hotspot info. " +
-                        "Join the DAP's Wi-Fi from this phone's system settings, paste the IP below, then Start streaming.",
+                    Text("On the DAP, tap Start hotspot. Point this phone's camera at the QR on the DAP to join, then type the IP below.",
                         style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(Bus.hotspotHost, { Bus.hotspotHost = it }, singleLine = true,
                         modifier = Modifier.fillMaxWidth(), label = { Text("DAP hotspot IP") })
@@ -335,4 +352,54 @@ class MainActivity : ComponentActivity() {
         enabled = canStart,
         onClick = { act.toggleSender() }
     )
+}
+
+@Composable
+fun QrDialog(ssid: String, pass: String, onClose: () -> Unit) {
+    if (ssid.isBlank() || pass.isBlank()) {
+        Dialog(onDismissRequest = onClose) {
+            Card {
+                Column(Modifier.padding(24.dp)) {
+                    Text("Hotspot credentials are empty. Start the hotspot first.")
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = onClose) { Text("Close") }
+                }
+            }
+        }
+        return
+    }
+    val payload = "WIFI:T:WPA;S:$ssid;P:$pass;;"
+    val bitmap = remember(payload) { generateQr(payload) }
+    Dialog(onDismissRequest = onClose) {
+        Card {
+            Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("Scan with the system camera", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(12.dp))
+                bitmap?.let {
+                    Image(it.asImageBitmap(), contentDescription = "Wi-Fi QR", modifier = Modifier.size(320.dp))
+                } ?: Text("Could not generate QR")
+                Spacer(Modifier.height(8.dp))
+                Text("SSID: $ssid", style = MaterialTheme.typography.bodyMedium)
+                Text("Password: $pass", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = onClose) { Text("Close") }
+            }
+        }
+    }
+}
+
+private fun generateQr(text: String, size: Int = 640): Bitmap? {
+    return try {
+        val hints = mapOf(
+            EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
+            EncodeHintType.MARGIN to 1,
+            EncodeHintType.CHARACTER_SET to "UTF-8"
+        )
+        val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        for (x in 0 until size) for (y in 0 until size) {
+            bmp.setPixel(x, y, if (matrix.get(x, y)) 0xFF000000.toInt() else 0xFFFFFFFF.toInt())
+        }
+        bmp
+    } catch (e: Exception) { null }
 }
