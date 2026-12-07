@@ -29,11 +29,30 @@ class SenderService : Service() {
             am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
         }
         running = true; Bus.txOn = true; Bus.txStatus = "Connecting…"
-        thread { stream(mp, transport, host, usb); stopSelf() }
+        thread { reconnectLoop(mp, transport, host, usb); stopSelf() }
         return START_NOT_STICKY
     }
 
-    private fun stream(mp: MediaProjection, transport: Transport, host: String?, usb: String?) {
+    /** Outer retry loop: keeps trying until the user presses Stop. */
+    private fun reconnectLoop(mp: MediaProjection, transport: Transport, host: String?, usb: String?) {
+        var attempt = 0
+        while (running) {
+            try {
+                attempt++
+                if (attempt > 1) Bus.txStatus = "Reconnecting… (attempt $attempt)"
+                streamOnce(mp, transport, host, usb)
+                // If streamOnce returned normally, the user stopped it.
+                break
+            } catch (e: Exception) {
+                if (!running) break
+                Bus.txStatus = "Connection lost — retrying in 2s (attempt $attempt)"
+                Thread.sleep(2000)
+            }
+        }
+        Bus.txStatus = "Stopped"
+    }
+
+    private fun streamOnce(mp: MediaProjection, transport: Transport, host: String?, usb: String?) {
         val rate = 48000
         val chunk = 1024 * 4
         val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
@@ -44,7 +63,6 @@ class SenderService : Service() {
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build())
             .setBufferSizeInBytes(chunk * 16).build()
-        var end = "Stopped"
         var out: OutputStream? = null
         try {
             val o: OutputStream = if (transport == Transport.USB)
@@ -65,11 +83,9 @@ class SenderService : Service() {
                 val n = rec.read(buf, 0, chunk)
                 if (n > 0) o.write(buf, 0, n)
             }
-        } catch (e: Exception) {
-            if (running) end = "Couldn't reach the receiver"
         } finally {
             try { out?.close() } catch (_: Exception) {}
-            rec.release(); mp.stop(); Bus.txStatus = end
+            rec.release()
         }
     }
 
