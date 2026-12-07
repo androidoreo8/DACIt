@@ -99,7 +99,6 @@ class MainActivity : ComponentActivity() {
             Bus.rxOn = false
             Bus.rxStatus = "Stopped"
             stopService(i)
-            // Also stop any hotspot that was started for the receiver
             HotspotHelper.stop()
         } else {
             Bus.rxOn = true
@@ -119,6 +118,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    fun startDirectListen() = WifiDirectHelper.listen(this)
+    fun stopDirectListen() = WifiDirectHelper.stopListen()
+
     // ----- Sender toggles -----
     fun toggleSender() {
         if (Bus.txOn) {
@@ -128,6 +130,16 @@ class MainActivity : ComponentActivity() {
         } else {
             startStream()
         }
+    }
+
+    fun copyHotspotInfo() {
+        val text = "DACIt Hotspot\n" +
+            "IP: ${Bus.hotspotIp}\n" +
+            "SSID: ${Bus.hotspotSsid}\n" +
+            "Password: ${Bus.hotspotPass}"
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("DACIt hotspot", text))
+        Toast.makeText(this, "Hotspot info copied", Toast.LENGTH_SHORT).show()
     }
 
     fun startStream() {
@@ -182,7 +194,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** A toggle button: filled with a checkmark when on, outlined when off. */
 @Composable fun ToggleButton(
     on: Boolean,
     onLabel: String,
@@ -197,7 +208,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** A chip-style toggle for transport selection. */
 @Composable fun TransportChip(label: String, selected: Boolean, onClick: () -> Unit) {
     FilterChip(selected, onClick, label = { Text(label) })
 }
@@ -226,7 +236,14 @@ class MainActivity : ComponentActivity() {
         on = directListening,
         onLabel = "Direct listening — tap to stop",
         offLabel = "Listen (Direct)",
-        onClick = { if (directListening) { Bus.rxStatus = "Wi-Fi Direct: stopped" } else act.startDirectListen() }
+        onClick = {
+            if (directListening) {
+                act.stopDirectListen()
+                Bus.rxStatus = "Wi-Fi Direct: stopped"
+            } else {
+                act.startDirectListen()
+            }
+        }
     )
 
     ToggleButton(
