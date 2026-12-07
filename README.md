@@ -28,5 +28,3 @@ The **DAP** runs the *Receiver*. The **source phone** runs the *Sender*. Audio c
    - *Hotspot*: join the DAP's hotspot from system Wi-Fi settings, paste the IP into the field, then **Start streaming**.
 
 ## Known limitations
-
--
