@@ -50,11 +50,8 @@ class MainActivity : ComponentActivity() {
             Manifest.permission.RECORD_AUDIO,
             Manifest.permission.POST_NOTIFICATIONS
         )
-        if (Build.VERSION.SDK_INT >= 33) {
-            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-        } else {
-            perms.add(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
+        if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        else perms.add(Manifest.permission.ACCESS_FINE_LOCATION)
         requestPermissions(perms.toTypedArray(), 1)
         handle(intent)
         checkExistingAccessory()
@@ -95,18 +92,42 @@ class MainActivity : ComponentActivity() {
     private fun launchProjection() =
         projection.launch(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
 
-    fun startDirectListen() = WifiDirectHelper.listen(this)
-    fun startHotspot() = HotspotHelper.start(this)
-    fun stopHotspot() = HotspotHelper.stop()
+    // ----- Receiver (DAP) toggles -----
+    fun toggleReceiver() {
+        val i = Intent(this, ReceiverService::class.java)
+        if (Bus.rxOn) {
+            Bus.rxOn = false
+            Bus.rxStatus = "Stopped"
+            stopService(i)
+            // Also stop any hotspot that was started for the receiver
+            HotspotHelper.stop()
+        } else {
+            Bus.rxOn = true
+            startForegroundService(i)
+        }
+    }
 
-    fun copyHotspotInfo() {
-        val text = "DACIt Hotspot\n" +
-            "IP: ${Bus.hotspotIp}\n" +
-            "SSID: ${Bus.hotspotSsid}\n" +
-            "Password: ${Bus.hotspotPass}"
-        val cm = getSystemService(ClipboardManager::class.java)
-        cm.setPrimaryClip(ClipData.newPlainText("DACIt hotspot", text))
-        Toast.makeText(this, "Hotspot info copied", Toast.LENGTH_SHORT).show()
+    fun toggleHotspot() {
+        if (Bus.hotspotIp.isNotBlank()) {
+            HotspotHelper.stop()
+            Bus.hotspotIp = ""
+            Bus.hotspotSsid = ""
+            Bus.hotspotPass = ""
+            Bus.rxStatus = "Hotspot stopped"
+        } else {
+            HotspotHelper.start(this)
+        }
+    }
+
+    // ----- Sender toggles -----
+    fun toggleSender() {
+        if (Bus.txOn) {
+            Bus.txOn = false
+            Bus.txStatus = "Stopped"
+            stopService(Intent(this, SenderService::class.java))
+        } else {
+            startStream()
+        }
     }
 
     fun startStream() {
@@ -161,6 +182,26 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/** A toggle button: filled with a checkmark when on, outlined when off. */
+@Composable fun ToggleButton(
+    on: Boolean,
+    onLabel: String,
+    offLabel: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    if (on) {
+        Button(onClick, Modifier.fillMaxWidth().height(56.dp)) { Text("● $onLabel") }
+    } else {
+        OutlinedButton(onClick, Modifier.fillMaxWidth().height(56.dp), enabled = enabled) { Text(offLabel) }
+    }
+}
+
+/** A chip-style toggle for transport selection. */
+@Composable fun TransportChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    FilterChip(selected, onClick, label = { Text(label) })
+}
+
 @Composable fun ReceiverScreen(act: MainActivity) {
     val acc = act.packageManager.hasSystemFeature("android.hardware.usb.accessory")
     StatusCard("Receiver status", Bus.rxStatus)
@@ -172,15 +213,28 @@ class MainActivity : ComponentActivity() {
         if (acc) "USB cable mode: supported." else "USB cable mode: not reported by this device.",
         style = MaterialTheme.typography.bodyMedium
     )
-    Button({ val i = Intent(act, ReceiverService::class.java)
-             if (Bus.rxOn) act.stopService(i) else act.startForegroundService(i) },
-        Modifier.fillMaxWidth().height(56.dp)) { Text(if (Bus.rxOn) "Stop receiver" else "Start receiver") }
+    ToggleButton(
+        on = Bus.rxOn,
+        onLabel = "Receiver ON — tap to stop",
+        offLabel = "Start receiver",
+        onClick = { act.toggleReceiver() }
+    )
 
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-        OutlinedButton({ act.startDirectListen() }, Modifier.weight(1f)) { Text("Listen (Direct)") }
-        OutlinedButton({ act.startHotspot() }, Modifier.weight(1f)) { Text("Start hotspot") }
-    }
-    OutlinedButton({ act.stopHotspot() }, Modifier.fillMaxWidth()) { Text("Stop hotspot") }
+    val directListening = Bus.rxStatus.startsWith("Wi-Fi Direct: discovering") ||
+        Bus.rxStatus.startsWith("Wi-Fi Direct: group formed")
+    ToggleButton(
+        on = directListening,
+        onLabel = "Direct listening — tap to stop",
+        offLabel = "Listen (Direct)",
+        onClick = { if (directListening) { Bus.rxStatus = "Wi-Fi Direct: stopped" } else act.startDirectListen() }
+    )
+
+    ToggleButton(
+        on = Bus.hotspotIp.isNotBlank(),
+        onLabel = "Hotspot ON — tap to stop",
+        offLabel = "Start hotspot",
+        onClick = { act.toggleHotspot() }
+    )
 
     if (Bus.hotspotIp.isNotBlank()) {
         Card(Modifier.fillMaxWidth()) {
@@ -201,10 +255,10 @@ class MainActivity : ComponentActivity() {
     LaunchedEffect(Unit) { act.scan(); act.refreshUsb() }
     StatusCard("Sender status", Bus.txStatus)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(Bus.transport == Transport.USB, { Bus.transport = Transport.USB }, label = { Text("USB") })
-        FilterChip(Bus.transport == Transport.NETWORK, { Bus.transport = Transport.NETWORK }, label = { Text("Network") })
-        FilterChip(Bus.transport == Transport.DIRECT, { Bus.transport = Transport.DIRECT }, label = { Text("Direct") })
-        FilterChip(Bus.transport == Transport.HOTSPOT, { Bus.transport = Transport.HOTSPOT }, label = { Text("Hotspot") })
+        TransportChip("USB", Bus.transport == Transport.USB) { Bus.transport = Transport.USB }
+        TransportChip("Network", Bus.transport == Transport.NETWORK) { Bus.transport = Transport.NETWORK }
+        TransportChip("Direct", Bus.transport == Transport.DIRECT) { Bus.transport = Transport.DIRECT }
+        TransportChip("Hotspot", Bus.transport == Transport.HOTSPOT) { Bus.transport = Transport.HOTSPOT }
     }
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -251,6 +305,17 @@ class MainActivity : ComponentActivity() {
         }
         Switch(Bus.mute, { Bus.mute = it })
     }
-    Button({ if (Bus.txOn) act.stopService(Intent(act, SenderService::class.java)) else act.startStream() },
-        Modifier.fillMaxWidth().height(56.dp)) { Text(if (Bus.txOn) "Stop streaming" else "Start streaming") }
+    val canStart = when (Bus.transport) {
+        Transport.USB -> Bus.usbSel.isNotBlank()
+        Transport.NETWORK -> Bus.target.isNotBlank()
+        Transport.DIRECT -> true
+        Transport.HOTSPOT -> Bus.hotspotHost.isNotBlank()
+    }
+    ToggleButton(
+        on = Bus.txOn,
+        onLabel = "Streaming — tap to stop",
+        offLabel = "Start streaming",
+        enabled = canStart,
+        onClick = { act.toggleSender() }
+    )
 }
