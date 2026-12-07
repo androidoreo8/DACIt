@@ -2,9 +2,7 @@ package dev.dapdac
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.net.wifi.SoftApConfiguration
 import android.net.wifi.WifiManager
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import java.net.Inet4Address
@@ -15,29 +13,11 @@ object HotspotHelper {
     @SuppressLint("MissingPermission")
     fun start(ctx: Context) {
         val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-
-        if (Build.VERSION.SDK_INT >= 33) {
-            // Android 13+: custom SSID/pass via SoftApConfiguration
-            val ssid = Bus.customSsid.ifBlank { "DACIt_${System.currentTimeMillis() % 10000}" }
-            val pass = Bus.customPass.ifBlank { "dacit12345" }
-            try {
-                val config = SoftApConfiguration.Builder()
-                    .setSsid(ssid)
-                    .setPassphrase(pass, SoftApConfiguration.SECURITY_TYPE_WPA2_PSK)
-                    .build()
-                wm.startLocalOnlyHotspotWithConfiguration(config, ctx.mainExecutor, callback(wm))
-                Bus.hotspotSsid = ssid
-                Bus.hotspotPass = pass
-            } catch (e: Exception) {
-                Bus.rxStatus = "Hotspot failed: ${e.message}"
-            }
-        } else {
-            // Android 12 and below: system generates random credentials
-            wm.startLocalOnlyHotspot(callback(wm), Handler(Looper.getMainLooper()))
-        }
+        // Use the system-generated credentials on all Android versions.
+        wm.startLocalOnlyHotspot(callback(), Handler(Looper.getMainLooper()))
     }
 
-    private fun callback(wm: WifiManager) = object : WifiManager.LocalOnlyHotspotCallback() {
+    private fun callback() = object : WifiManager.LocalOnlyHotspotCallback() {
         override fun onStarted(res: WifiManager.LocalOnlyHotspotReservation) {
             reservation = res
             val cfg = res.softApConfiguration
