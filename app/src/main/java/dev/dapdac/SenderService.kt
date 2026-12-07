@@ -133,7 +133,6 @@ class SenderService : Service() {
                 inp = s.getInputStream()
             }
 
-            // Non-null local handle: all writes below go through `o`
             val o: OutputStream = outStream ?: throw IOException("no output stream")
             o.write(ByteBuffer.allocate(12).putInt(MAGIC).putInt(rate).putInt(2).array())
             Bus.txStatus = when (transport) {
