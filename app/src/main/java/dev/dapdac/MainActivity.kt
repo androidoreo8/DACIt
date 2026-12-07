@@ -39,14 +39,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(i: Intent) { super.onNewIntent(i); handle(i) }
 
-    /** DAP side: Android launches us when the source phone switches this device into accessory mode. */
     private fun handle(i: Intent?) {
         if (i?.action != UsbManager.ACTION_USB_ACCESSORY_ATTACHED) return
         val acc = i.getParcelableExtra<UsbAccessory>(UsbManager.EXTRA_ACCESSORY) ?: return
         startForegroundService(Intent(this, ReceiverService::class.java).putExtra("acc", acc))
     }
 
-    /** Fallback: if the accessory broadcast was missed, start the receiver anyway if one is attached. */
     private fun checkExistingAccessory() {
         val um = getSystemService(UsbManager::class.java)
         um.accessoryList?.firstOrNull()?.let { acc ->
@@ -155,7 +153,7 @@ class MainActivity : ComponentActivity() {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Mute this device", style = MaterialTheme.typography.titleMedium)
-            Text("Silences local output while streaming", style = MaterialTheme.typography.bodySmall)
+            Text("Also silences the DAC (Android limitation)", style = MaterialTheme.typography.bodySmall)
         }
         Switch(Bus.mute, { Bus.mute = it })
     }
