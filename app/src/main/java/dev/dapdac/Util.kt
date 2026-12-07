@@ -28,13 +28,9 @@ object Bus {
     val found = mutableStateListOf<Pair<String, String>>()
     var directHost by mutableStateOf("")
     var hotspotHost by mutableStateOf("")
-
-    // Hotspot credentials (filled by HotspotHelper)
     var hotspotSsid by mutableStateOf("")
     var hotspotPass by mutableStateOf("")
     var hotspotIp by mutableStateOf("")
-
-    // Optional custom SSID/password for Android 13+ only
     var customSsid by mutableStateOf("")
     var customPass by mutableStateOf("")
 
@@ -47,7 +43,11 @@ object Bus {
 fun Service.goForeground(type: Int, text: String) {
     getSystemService(NotificationManager::class.java)
         .createNotificationChannel(NotificationChannel("dac", "DACIt", NotificationManager.IMPORTANCE_LOW))
-    val n = Notification.Builder(this, "dac").setContentTitle("DACIt").setContentText(text)
-        .setSmallIcon(android.R.drawable.ic_media_play).build()
+    val n = Notification.Builder(this, "dac")
+        .setContentTitle("DACIt")
+        .setContentText(text)
+        .setSmallIcon(android.R.drawable.ic_media_play)
+        .setOngoing(true)  // persistent, non-dismissible
+        .build()
     startForeground(1, n, type)
 }
