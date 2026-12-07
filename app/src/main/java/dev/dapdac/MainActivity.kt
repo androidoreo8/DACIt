@@ -134,6 +134,10 @@ class MainActivity : ComponentActivity() {
     fun startDirectListen() = WifiDirectHelper.listen(this)
     fun stopDirectListen() = WifiDirectHelper.stopListen()
 
+    fun sendMediaCommand(cmd: Int) {
+        ReceiverService.sendCommandStatic(cmd)
+    }
+
     fun copyHotspotInfo() {
         val text = "DACIt Hotspot\n" +
             "IP: ${Bus.hotspotIp}\n" +
@@ -263,6 +267,20 @@ class MainActivity : ComponentActivity() {
                     OutlinedButton({ act.openQr() }, Modifier.weight(1f)) { Text("Show QR") }
                     OutlinedButton({ act.copyHotspotInfo() }, Modifier.weight(1f)) { Text("Copy info") }
                 }
+            }
+        }
+    }
+    // Media controls (Pass 1: only works on Network / Direct / Hotspot — not USB)
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Media controls", style = MaterialTheme.typography.titleSmall)
+            Text("Sends commands to the source phone. Pass 1 only logs them on the sender — no playback control yet.",
+                style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton({ act.sendMediaCommand(CMD_PREV) }, Modifier.weight(1f)) { Text("⏮") }
+                OutlinedButton({ act.sendMediaCommand(CMD_PLAY) }, Modifier.weight(1f)) { Text("▶") }
+                OutlinedButton({ act.sendMediaCommand(CMD_PAUSE) }, Modifier.weight(1f)) { Text("⏸") }
+                OutlinedButton({ act.sendMediaCommand(CMD_NEXT) }, Modifier.weight(1f)) { Text("⏭") }
             }
         }
     }
