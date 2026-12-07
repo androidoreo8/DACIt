@@ -36,7 +36,7 @@ class SenderService : Service() {
 
     private fun stream(mp: MediaProjection, host: String?, usb: String?) {
         val rate = 48000
-        val chunk = rate / 100 * 4 // 10 ms of stereo 16-bit
+        val chunk = 1024 * 4  // 1024 frames of stereo 16-bit = one full block
         val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -44,7 +44,7 @@ class SenderService : Service() {
         val rec = AudioRecord.Builder().setAudioPlaybackCaptureConfig(cfg)
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build())
-            .setBufferSizeInBytes(chunk * 8).build()
+            .setBufferSizeInBytes(chunk * 4).build()
         var end = "Stopped"
         var out: OutputStream? = null
         try {
@@ -57,14 +57,9 @@ class SenderService : Service() {
             Bus.txStatus = if (usb != null) "Streaming over USB cable" else "Streaming to $host"
             rec.startRecording()
             val buf = ByteArray(chunk)
-            var last = System.nanoTime()
             while (running) {
-                val n = rec.read(buf, 0, chunk, AudioRecord.READ_NON_BLOCKING)
-                val now = System.nanoTime()
-                if (n > 0) { o.write(buf, 0, n); last = now }
-                else if (now - last > 10_000_000L) {
-                    java.util.Arrays.fill(buf, 0); o.write(buf, 0, chunk); last = now
-                } else Thread.sleep(1)
+                val n = rec.read(buf, 0, chunk)   // blocking: always a full chunk
+                if (n > 0) o.write(buf, 0, n)
             }
         } catch (e: Exception) {
             if (running) end = "Couldn't reach the receiver"
