@@ -33,7 +33,6 @@ class SenderService : Service() {
         return START_NOT_STICKY
     }
 
-    /** Outer retry loop: keeps trying until the user presses Stop. */
     private fun reconnectLoop(mp: MediaProjection, transport: Transport, host: String?, usb: String?) {
         var attempt = 0
         while (running) {
@@ -41,7 +40,6 @@ class SenderService : Service() {
                 attempt++
                 if (attempt > 1) Bus.txStatus = "Reconnecting… (attempt $attempt)"
                 streamOnce(mp, transport, host, usb)
-                // If streamOnce returned normally, the user stopped it.
                 break
             } catch (e: Exception) {
                 if (!running) break
