@@ -75,14 +75,13 @@ class ReceiverService : Service() {
         if (Bus.rxStatus.startsWith("Waiting for a sender")) Bus.rxStatus = "Network listener stopped"
     }
 
-    /** USB: reopen the accessory up to 3 times if the cable nudges. */
     private fun usbLoopRetry(acc: UsbAccessory) {
         var attempt = 0
         while (running && attempt < 3) {
             attempt++
             try {
                 usbOnce(acc)
-                break  // clean exit (user stopped)
+                break
             } catch (e: Exception) {
                 if (!running) break
                 Bus.rxStatus = "USB error: ${e.message ?: "unknown"} — retrying (${attempt}/3)"
@@ -123,10 +122,12 @@ class ReceiverService : Service() {
             .setBufferSizeInBytes(maxOf(min * 12, chunk * 8))
             .build()
         val buf = ByteArray(chunk)
-        var lastUnder = 0
+        var silentChunks = 0
+        var playing = false
         try {
             t.write(ByteArray(chunk * 4), 0, chunk * 4)
             t.play()
+            playing = true
             while (true) {
                 var got = 0
                 while (got < chunk) {
@@ -134,12 +135,19 @@ class ReceiverService : Service() {
                     if (n < 0) return
                     got += n
                 }
-                t.write(buf, 0, chunk)
-                val u = t.underrunCount
-                if (u != lastUnder) {
-                    lastUnder = u
-                    Bus.rxStatus = "Playing: $rate Hz, $ch ch · $u underruns"
+                val isSilent = buf.all { it == 0.toByte() }
+                if (isSilent) {
+                    silentChunks++
+                    if (silentChunks > 20 && playing) { t.pause(); playing = false }
+                    if (!playing) continue
+                } else {
+                    if (!playing) {
+                        t.play(); playing = true
+                        t.write(ByteArray(chunk), 0, chunk)
+                    }
+                    silentChunks = 0
                 }
+                t.write(buf, 0, chunk)
             }
         } catch (e: java.io.EOFException) {
         } finally { t.stop(); t.release() }
