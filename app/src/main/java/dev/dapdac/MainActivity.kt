@@ -121,6 +121,16 @@ class MainActivity : ComponentActivity() {
     fun startDirectListen() = WifiDirectHelper.listen(this)
     fun stopDirectListen() = WifiDirectHelper.stopListen()
 
+    fun copyHotspotInfo() {
+        val text = "DACIt Hotspot\n" +
+            "IP: ${Bus.hotspotIp}\n" +
+            "SSID: ${Bus.hotspotSsid}\n" +
+            "Password: ${Bus.hotspotPass}"
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("DACIt hotspot", text))
+        Toast.makeText(this, "Hotspot info copied", Toast.LENGTH_SHORT).show()
+    }
+
     // ----- Sender toggles -----
     fun toggleSender() {
         if (Bus.txOn) {
@@ -130,16 +140,6 @@ class MainActivity : ComponentActivity() {
         } else {
             startStream()
         }
-    }
-
-    fun copyHotspotInfo() {
-        val text = "DACIt Hotspot\n" +
-            "IP: ${Bus.hotspotIp}\n" +
-            "SSID: ${Bus.hotspotSsid}\n" +
-            "Password: ${Bus.hotspotPass}"
-        val cm = getSystemService(ClipboardManager::class.java)
-        cm.setPrimaryClip(ClipData.newPlainText("DACIt hotspot", text))
-        Toast.makeText(this, "Hotspot info copied", Toast.LENGTH_SHORT).show()
     }
 
     fun startStream() {
