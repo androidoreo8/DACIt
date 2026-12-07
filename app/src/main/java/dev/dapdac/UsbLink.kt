@@ -26,7 +26,6 @@ object UsbLink {
         um.requestPermission(d, PendingIntent.getBroadcast(ctx, 0, Intent(ACT).setPackage(ctx.packageName), PendingIntent.FLAG_MUTABLE))
     }
 
-    /** AOA handshake. Calls done with the re-enumerated accessory-mode device, or null on failure. */
     fun toAccessory(ctx: Context, d: UsbDevice, done: (UsbDevice?) -> Unit) = thread {
         val um = ctx.getSystemService(UsbManager::class.java)
         if (isAcc(d)) {
