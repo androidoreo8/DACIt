@@ -35,8 +35,17 @@ class ReceiverService : Service() {
     override fun onBind(i: Intent?) = null
 
     fun sendCommand(cmd: Int) {
-        val o = commandOut ?: return
-        try { o.write(cmd); o.flush() } catch (_: Exception) {}
+        val o = commandOut
+        if (o == null) {
+            Bus.rxStatus = "No command channel (sender not connected)"
+            return
+        }
+        try {
+            o.write(cmd); o.flush()
+            Bus.rxStatus = "Sent command $cmd"
+        } catch (e: Exception) {
+            Bus.rxStatus = "Command write failed: ${e.message}"
+        }
     }
 
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
