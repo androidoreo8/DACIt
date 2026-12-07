@@ -6,6 +6,7 @@ import android.content.Intent
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -42,7 +43,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
-        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
+        val perms = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.POST_NOTIFICATIONS
+        )
+        if (Build.VERSION.SDK_INT >= 33) {
+            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        } else {
+            perms.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        requestPermissions(perms.toTypedArray(), 1)
         handle(intent)
         checkExistingAccessory()
         setContent { App(this) }
@@ -82,7 +92,6 @@ class MainActivity : ComponentActivity() {
     private fun launchProjection() =
         projection.launch(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
 
-    /** DAP: called from the receiver screen when the user picks Direct or Hotspot. */
     fun startDirectListen() = WifiDirectHelper.listen(this)
     fun startHotspot() = HotspotHelper.start(this)
     fun stopHotspot() = HotspotHelper.stop()
