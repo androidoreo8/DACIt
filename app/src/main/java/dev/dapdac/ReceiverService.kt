@@ -21,14 +21,22 @@ class ReceiverService : Service() {
 
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
         goForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK, "Receiver running")
+        val acc = i?.getParcelableExtra<UsbAccessory>("acc")
         if (!running) {
             running = true; Bus.rxOn = true
-            thread { discoveryLoop() }
-            thread { loop() }
-        }
-        i?.getParcelableExtra<UsbAccessory>("acc")?.let { acc ->
-            Bus.rxStatus = "USB accessory attached, opening..."
+            if (acc == null) {
+                Bus.rxStatus = "Network mode started"
+                thread { discoveryLoop() }
+                thread { loop() }
+            } else {
+                Bus.rxStatus = "USB accessory received at startup"
+                thread { usbLoop(acc) }
+            }
+        } else if (acc != null) {
+            Bus.rxStatus = "USB accessory received (service already running)"
             thread { usbLoop(acc) }
+        } else {
+            Bus.rxStatus = "Start command with no USB accessory (network only)"
         }
         return START_STICKY
     }
@@ -87,6 +95,7 @@ class ReceiverService : Service() {
     private fun avail(d: DataInputStream) = try { d.available() } catch (e: java.io.IOException) { 0 }
 
     private fun play(d: DataInputStream, rate: Int, ch: Int) {
+        Bus.rxStatus = "Playing: $rate Hz, $ch ch"
         val mask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val frame = 2 * ch
         val burst = rate / 100 // 10 ms in frames
@@ -96,20 +105,20 @@ class ReceiverService : Service() {
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
             .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-            .setBufferSizeInBytes(maxOf(min, burst * frame * 16)) // capacity: room to grow
+            .setBufferSizeInBytes(maxOf(min, burst * frame * 64)) // bigger buffer = fewer dropouts
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY).build()
-        t.setBufferSizeInFrames(minOf(maxOf(min / frame, burst * 3), t.getBufferCapacityInFrames())) // start ~30 ms
+        t.setBufferSizeInFrames(minOf(maxOf(min / frame, burst * 3), t.getBufferCapacityInFrames()))
         val buf = ByteArray(burst * frame)
         var under = 0
         try {
-            t.write(ByteArray(buf.size * 2), 0, buf.size * 2) // silent pre-roll avoids start-up clicks
+            t.write(ByteArray(buf.size * 2), 0, buf.size * 2)
             t.play()
             while (true) {
                 d.readFully(buf)
-                while (avail(d) > buf.size * 20) d.skipBytes(buf.size) // network stalled: drop >200 ms backlog
+                while (avail(d) > buf.size * 20) d.skipBytes(buf.size)
                 t.write(buf, 0, buf.size)
                 val u = t.getUnderrunCount()
-                if (u != under) { // underrun: grow the buffer 10 ms
+                if (u != under) {
                     under = u
                     t.setBufferSizeInFrames(minOf(t.getBufferSizeInFrames() + burst, t.getBufferCapacityInFrames()))
                 }
