@@ -67,5 +67,4 @@ CI builds a debug APK on every push and uploads `DACIt<version>.apk.zip` as an a
 - [x] Local-only hotspot + Wi-Fi QR
 - [x] Toggle buttons with visible state
 - [x] Underrun counter in receiver status
-- [ ] Shizuku mode for true silent-phone playback
-- [ ] Bluetooth transport (RFCOMM + lossy codec; limited by Android)
+- [ ] Media controls to Sender
