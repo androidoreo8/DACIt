@@ -23,10 +23,21 @@ import androidx.compose.ui.unit.dp
 
 class MainActivity : ComponentActivity() {
     private val projection = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
-        if (r.resultCode == RESULT_OK) startForegroundService(
-            Intent(this, SenderService::class.java).putExtra("host", Bus.target.trim())
-                .putExtra("usb", if (Bus.usb) Bus.usbName else null)
-                .putExtra("mute", Bus.mute).putExtra("code", r.resultCode).putExtra("data", r.data))
+        if (r.resultCode == RESULT_OK) {
+            val intent = Intent(this, SenderService::class.java)
+                .putExtra("transport", Bus.transport.name)
+                .putExtra("host", when (Bus.transport) {
+                    Transport.NETWORK -> Bus.target.trim()
+                    Transport.DIRECT -> Bus.directHost
+                    Transport.HOTSPOT -> Bus.hotspotHost
+                    Transport.USB -> ""
+                })
+                .putExtra("usb", if (Bus.transport == Transport.USB) Bus.usbName else null)
+                .putExtra("mute", Bus.mute)
+                .putExtra("code", r.resultCode)
+                .putExtra("data", r.data)
+            startForegroundService(intent)
+        }
     }
 
     override fun onCreate(b: Bundle?) {
@@ -71,17 +82,34 @@ class MainActivity : ComponentActivity() {
     private fun launchProjection() =
         projection.launch(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
 
+    /** DAP: called from the receiver screen when the user picks Direct or Hotspot. */
+    fun startDirectListen() = WifiDirectHelper.listen(this)
+    fun startHotspot() = HotspotHelper.start(this)
+    fun stopHotspot() = HotspotHelper.stop()
+
     fun startStream() {
-        if (!Bus.usb) { if (Bus.target.isNotBlank()) launchProjection(); return }
-        val d = getSystemService(UsbManager::class.java).deviceList[Bus.usbSel]
-        if (d == null) { Bus.txStatus = "No USB device selected"; return }
-        Bus.txStatus = "Connecting cable… accept the prompts on both devices"
-        UsbLink.permit(this, d) {
-            UsbLink.toAccessory(this, d) { acc ->
-                runOnUiThread {
-                    if (acc == null) Bus.txStatus = "The DAP didn't enter accessory mode"
-                    else UsbLink.permit(this, acc) { Bus.usbName = acc.deviceName; launchProjection() }
+        when (Bus.transport) {
+            Transport.USB -> {
+                val d = getSystemService(UsbManager::class.java).deviceList[Bus.usbSel]
+                if (d == null) { Bus.txStatus = "No USB device selected"; return }
+                Bus.txStatus = "Connecting cable…"
+                UsbLink.permit(this, d) {
+                    UsbLink.toAccessory(this, d) { acc ->
+                        runOnUiThread {
+                            if (acc == null) Bus.txStatus = "The DAP didn't enter accessory mode"
+                            else UsbLink.permit(this, acc) { Bus.usbName = acc.deviceName; launchProjection() }
+                        }
+                    }
                 }
+            }
+            Transport.NETWORK -> if (Bus.target.isNotBlank()) launchProjection()
+            Transport.DIRECT -> WifiDirectHelper.connect(this) { ip ->
+                Bus.directHost = ip
+                runOnUiThread { launchProjection() }
+            }
+            Transport.HOTSPOT -> {
+                if (Bus.hotspotHost.isBlank()) { Bus.txStatus = "Enter the hotspot IP from the DAP screen"; return }
+                launchProjection()
             }
         }
     }
@@ -93,7 +121,7 @@ class MainActivity : ComponentActivity() {
         surface = Color(0xFF0E1116), surfaceVariant = Color(0xFF1A1F29))) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text("DAP DAC", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+                Text("DACIt", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
                 TabRow(selectedTabIndex = role, containerColor = Color.Transparent) {
                     Tab(role == 0, { role = 0 }, text = { Text("Receiver (DAP)") })
                     Tab(role == 1, { role = 1 }, text = { Text("Sender") })
@@ -114,46 +142,75 @@ class MainActivity : ComponentActivity() {
 @Composable fun ReceiverScreen(ctx: Context) {
     val acc = ctx.packageManager.hasSystemFeature("android.hardware.usb.accessory")
     StatusCard("Receiver status", Bus.rxStatus)
-    Text("Network: turn on USB tethering (or join the same Wi-Fi), then start the receiver.\n" +
-        "USB cable: just plug into the source phone and start streaming there. Accept the “Open DAP DAC?” prompt here and choose Always.\n\n" +
-        if (acc) "USB cable mode: supported by this device." else "USB cable mode: this device does not report support, use network mode.",
-        style = MaterialTheme.typography.bodyMedium)
+    Text(
+        "Network: enable USB tethering or join the same Wi-Fi, then Start receiver.\n" +
+        "USB cable: just plug into the source phone and start streaming there.\n" +
+        "Wi-Fi Direct: tap Listen, then connect from the sender.\n" +
+        "Hotspot: tap Start hotspot, then connect from the sender.\n\n" +
+        if (acc) "USB cable mode: supported." else "USB cable mode: not reported by this device.",
+        style = MaterialTheme.typography.bodyMedium
+    )
     Button({ val i = Intent(ctx, ReceiverService::class.java)
              if (Bus.rxOn) ctx.stopService(i) else ctx.startForegroundService(i) },
         Modifier.fillMaxWidth().height(56.dp)) { Text(if (Bus.rxOn) "Stop receiver" else "Start receiver") }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton({ (ctx as? MainActivity)?.startDirectListen() }, Modifier.weight(1f)) { Text("Listen (Direct)") }
+        OutlinedButton({ (ctx as? MainActivity)?.startHotspot() }, Modifier.weight(1f)) { Text("Start hotspot") }
+    }
+    OutlinedButton({ (ctx as? MainActivity)?.stopHotspot() }, Modifier.fillMaxWidth()) { Text("Stop hotspot") }
 }
 
 @Composable fun SenderScreen(act: MainActivity) {
     LaunchedEffect(Unit) { act.scan(); act.refreshUsb() }
     StatusCard("Sender status", Bus.txStatus)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(Bus.usb, { Bus.usb = true }, label = { Text("USB cable") })
-        FilterChip(!Bus.usb, { Bus.usb = false }, label = { Text("Network") })
+        FilterChip(Bus.transport == Transport.USB, { Bus.transport = Transport.USB }, label = { Text("USB") })
+        FilterChip(Bus.transport == Transport.NETWORK, { Bus.transport = Transport.NETWORK }, label = { Text("Network") })
+        FilterChip(Bus.transport == Transport.DIRECT, { Bus.transport = Transport.DIRECT }, label = { Text("Direct") })
+        FilterChip(Bus.transport == Transport.HOTSPOT, { Bus.transport = Transport.HOTSPOT }, label = { Text("Hotspot") })
     }
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Receiver (DAC)", style = MaterialTheme.typography.titleMedium)
-            if (Bus.usb) {
-                if (!act.packageManager.hasSystemFeature("android.hardware.usb.host"))
-                    Text("This phone doesn't report USB host (OTG) support.", style = MaterialTheme.typography.bodySmall)
-                if (Bus.usbDevs.isEmpty()) Text("No USB device detected. Plug the DAP in, then refresh.",
-                    style = MaterialTheme.typography.bodySmall)
-                Bus.usbDevs.forEach { (id, label) -> FilterChip(Bus.usbSel == id, { Bus.usbSel = id }, label = { Text(label) }) }
-                OutlinedButton({ act.refreshUsb() }) { Text("Refresh devices") }
-            } else {
-                if (Bus.found.isEmpty()) Text("No receivers found yet. Start the receiver on the DAP, then scan.",
-                    style = MaterialTheme.typography.bodySmall)
-                Bus.found.forEach { (n, ip) -> FilterChip(Bus.target == ip, { Bus.target = ip }, label = { Text("$n · $ip") }) }
-                OutlinedTextField(Bus.target, { Bus.target = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Receiver address (auto-filled)") })
-                OutlinedButton({ act.scan() }) { Text("Scan for receivers") }
+            when (Bus.transport) {
+                Transport.USB -> {
+                    if (Bus.usbDevs.isEmpty()) Text("No USB device detected. Plug the DAP in, then refresh.",
+                        style = MaterialTheme.typography.bodySmall)
+                    Bus.usbDevs.forEach { (id, label) ->
+                        FilterChip(Bus.usbSel == id, { Bus.usbSel = id }, label = { Text(label) })
+                    }
+                    OutlinedButton({ act.refreshUsb() }) { Text("Refresh devices") }
+                }
+                Transport.NETWORK -> {
+                    if (Bus.found.isEmpty()) Text("No receivers found yet. Start the receiver on the DAP, then scan.",
+                        style = MaterialTheme.typography.bodySmall)
+                    Bus.found.forEach { (n, ip) ->
+                        FilterChip(Bus.target == ip, { Bus.target = ip }, label = { Text("$n · $ip") })
+                    }
+                    OutlinedTextField(Bus.target, { Bus.target = it }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth(), label = { Text("Receiver address") })
+                    OutlinedButton({ act.scan() }) { Text("Scan for receivers") }
+                }
+                Transport.DIRECT -> {
+                    Text("Tap Start streaming. The sender will discover and join the DAP's Wi-Fi Direct group.",
+                        style = MaterialTheme.typography.bodySmall)
+                    if (Bus.directHost.isNotBlank())
+                        Text("Connected: ${Bus.directHost}", style = MaterialTheme.typography.bodyMedium)
+                }
+                Transport.HOTSPOT -> {
+                    Text("Start the hotspot on the DAP. The DAP screen shows the SSID and password. " +
+                        "Join it from this phone's Wi-Fi settings, then type the DAP's IP below " +
+                        "(usually 192.168.43.1).", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(Bus.hotspotHost, { Bus.hotspotHost = it }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth(), label = { Text("DAP hotspot IP") })
+                }
             }
         }
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text("Mute this device", style = MaterialTheme.typography.titleMedium)
-            Text("Also silences the DAC (Android limitation)", style = MaterialTheme.typography.bodySmall)
+            Text("Mute phone speaker", style = MaterialTheme.typography.titleMedium)
+            Text("DAC also mutes — Android limitation", style = MaterialTheme.typography.bodySmall)
         }
         Switch(Bus.mute, { Bus.mute = it })
     }
