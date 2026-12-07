@@ -12,7 +12,6 @@ import java.nio.ByteBuffer
 import java.net.Socket
 import kotlin.concurrent.thread
 
-/** Runs on the source phone: captures playback audio, optionally mutes local output, streams to the DAP. */
 class SenderService : Service() {
     @Volatile private var running = false
     private var prevVol = -1
@@ -23,7 +22,6 @@ class SenderService : Service() {
         val host = i.getStringExtra("host"); val usb = i.getStringExtra("usb")
         val mp = getSystemService(MediaProjectionManager::class.java)
             .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra<Intent>("data")!!)
-        // NOTE: muting the source speaker also mutes the captured stream — Android limitation.
         if (i.getBooleanExtra("mute", true)) {
             val am = getSystemService(AudioManager::class.java)
             prevVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -36,7 +34,7 @@ class SenderService : Service() {
 
     private fun stream(mp: MediaProjection, host: String?, usb: String?) {
         val rate = 48000
-        val chunk = 1024 * 4  // 1024 frames of stereo 16-bit = one full block
+        val chunk = 1024 * 4
         val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -44,7 +42,7 @@ class SenderService : Service() {
         val rec = AudioRecord.Builder().setAudioPlaybackCaptureConfig(cfg)
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build())
-            .setBufferSizeInBytes(chunk * 4).build()
+            .setBufferSizeInBytes(chunk * 16).build()
         var end = "Stopped"
         var out: OutputStream? = null
         try {
@@ -58,7 +56,7 @@ class SenderService : Service() {
             rec.startRecording()
             val buf = ByteArray(chunk)
             while (running) {
-                val n = rec.read(buf, 0, chunk)   // blocking: always a full chunk
+                val n = rec.read(buf, 0, chunk)
                 if (n > 0) o.write(buf, 0, n)
             }
         } catch (e: Exception) {
