@@ -22,6 +22,16 @@ class ReceiverService : Service() {
     private var disco: DatagramSocket? = null
     @Volatile private var commandOut: OutputStream? = null
 
+    companion object {
+        @Volatile private var instance: ReceiverService? = null
+        fun sendCommandStatic(cmd: Int) { instance?.sendCommand(cmd) }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+    }
+
     override fun onBind(i: Intent?) = null
 
     fun sendCommand(cmd: Int) {
@@ -56,7 +66,6 @@ class ReceiverService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Try to restart the service if the user swipes the app from recents.
         val restartIntent = Intent(applicationContext, this::class.java)
         val pendingIntent = PendingIntent.getService(
             this, 1, restartIntent,
@@ -203,5 +212,6 @@ class ReceiverService : Service() {
     override fun onDestroy() {
         running = false; Bus.rxOn = false; Bus.rxStatus = "Stopped"
         server?.close(); disco?.close(); commandOut = null
+        instance = null
     }
 }
