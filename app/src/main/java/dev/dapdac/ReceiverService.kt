@@ -12,7 +12,6 @@ import java.io.FileInputStream
 import java.net.*
 import kotlin.concurrent.thread
 
-/** Runs on the DAP: plays the incoming stream through its DAC. */
 class ReceiverService : Service() {
     @Volatile private var running = false
     private var server: ServerSocket? = null
@@ -22,21 +21,25 @@ class ReceiverService : Service() {
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
         goForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK, "Receiver running")
         val acc = i?.getParcelableExtra<UsbAccessory>("acc")
+        if (acc != null) {
+            Bus.rxStatus = "Switching to USB accessory…"
+            running = false
+            server?.close()
+            server = null
+            Thread.sleep(80)
+            running = true
+            Bus.rxOn = true
+            Bus.rxStatus = "USB accessory received"
+            thread { usbLoop(acc) }
+            return START_STICKY
+        }
         if (!running) {
             running = true; Bus.rxOn = true
-            if (acc == null) {
-                Bus.rxStatus = "Network mode started"
-                thread { discoveryLoop() }
-                thread { loop() }
-            } else {
-                Bus.rxStatus = "USB accessory received at startup"
-                thread { usbLoop(acc) }
-            }
-        } else if (acc != null) {
-            Bus.rxStatus = "USB accessory received (service already running)"
-            thread { usbLoop(acc) }
+            Bus.rxStatus = "Network mode started"
+            thread { discoveryLoop() }
+            thread { loop() }
         } else {
-            Bus.rxStatus = "Start command with no USB accessory (network only)"
+            Bus.rxStatus = "Receiver already running (network mode)"
         }
         return START_STICKY
     }
@@ -69,6 +72,7 @@ class ReceiverService : Service() {
                 }
             } catch (e: Exception) { if (!running) break }
         }
+        if (Bus.rxStatus.startsWith("Waiting for a sender")) Bus.rxStatus = "Network listener stopped"
     }
 
     private fun usbLoop(acc: UsbAccessory) {
@@ -79,6 +83,7 @@ class ReceiverService : Service() {
         try {
             pfd.use {
                 val d = DataInputStream(FileInputStream(it.fileDescriptor).buffered(16384))
+                Bus.rxStatus = "USB open, waiting for header…"
                 if (d.readInt() != MAGIC) {
                     Bus.rxStatus = "USB: bad magic, not our stream"
                     return
@@ -92,36 +97,31 @@ class ReceiverService : Service() {
         Bus.rxStatus = "Waiting for a sender…"
     }
 
-    private fun avail(d: DataInputStream) = try { d.available() } catch (e: java.io.IOException) { 0 }
-
     private fun play(d: DataInputStream, rate: Int, ch: Int) {
         Bus.rxStatus = "Playing: $rate Hz, $ch ch"
         val mask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val frame = 2 * ch
-        val burst = rate / 100 // 10 ms in frames
+        val chunk = 1024 * frame
         val min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
         val t = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
             .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-            .setBufferSizeInBytes(maxOf(min, burst * frame * 64)) // bigger buffer = fewer dropouts
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY).build()
-        t.setBufferSizeInFrames(minOf(maxOf(min / frame, burst * 3), t.getBufferCapacityInFrames()))
-        val buf = ByteArray(burst * frame)
-        var under = 0
+            .setBufferSizeInBytes(maxOf(min * 12, chunk * 8))
+            .build()
+        val buf = ByteArray(chunk)
         try {
-            t.write(ByteArray(buf.size * 2), 0, buf.size * 2)
+            t.write(ByteArray(chunk * 4), 0, chunk * 4)
             t.play()
             while (true) {
-                d.readFully(buf)
-                while (avail(d) > buf.size * 20) d.skipBytes(buf.size)
-                t.write(buf, 0, buf.size)
-                val u = t.getUnderrunCount()
-                if (u != under) {
-                    under = u
-                    t.setBufferSizeInFrames(minOf(t.getBufferSizeInFrames() + burst, t.getBufferCapacityInFrames()))
+                var got = 0
+                while (got < chunk) {
+                    val n = d.read(buf, got, chunk - got)
+                    if (n < 0) return
+                    got += n
                 }
+                t.write(buf, 0, chunk)
             }
         } catch (e: java.io.EOFException) {
         } finally { t.stop(); t.release() }
