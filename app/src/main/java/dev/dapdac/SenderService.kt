@@ -67,15 +67,12 @@ class SenderService : Service() {
         }
 
         running = true; Bus.txOn = true; Bus.txStatus = "Connecting…"
+        MediaCommandBus.reset()
         thread { reconnectLoop(mp, transport, host, usb); stopSelf() }
         return START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Best-effort restart when the user swipes the app from recents.
-        // Note: MediaProjection token is already consumed, so the restarted
-        // service won't be able to capture audio. This keeps the notification
-        // alive but the stream will need to be restarted from the UI.
         val restartIntent = Intent(applicationContext, this::class.java)
         val pendingIntent = PendingIntent.getService(
             this, 2, restartIntent,
@@ -193,14 +190,9 @@ class SenderService : Service() {
     }
 
     private fun handleCommand(cmd: Int) {
-        val name = when (cmd) {
-            CMD_PLAY -> "play"
-            CMD_PAUSE -> "pause"
-            CMD_NEXT -> "next"
-            CMD_PREV -> "prev"
-            else -> "unknown($cmd)"
-        }
-        Bus.txStatus = "Remote: $name (Pass 1 — not wired to media yet)"
+        MediaCommandBus.record(cmd)
+        Bus.txStatus = "Remote: ${MediaCommandBus.lastCommandName} " +
+            "(#${MediaCommandBus.receivedCount})"
     }
 
     override fun onDestroy() {
