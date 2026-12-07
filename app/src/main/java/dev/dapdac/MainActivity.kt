@@ -52,8 +52,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // Controls the QR dialog
-    private var showQr by mutableStateOf(false)
+    // Public so the top-level App composable can read it
+    var showQr by mutableStateOf(false)
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
