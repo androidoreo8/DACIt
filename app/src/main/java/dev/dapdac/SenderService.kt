@@ -116,8 +116,7 @@ class SenderService : Service() {
         val rec = AudioRecord.Builder().setAudioPlaybackCaptureConfig(cfg)
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build())
-            .setBufferSizeInBytes(chunk * 16).build()
-
+            .setBufferSizeInBytes(chunk * 4).build()   // <-- was chunk * 16
         var socket: Socket? = null
         var outStream: OutputStream? = null
         var inp: InputStream? = null
