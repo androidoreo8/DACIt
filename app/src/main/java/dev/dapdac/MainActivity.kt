@@ -1,6 +1,8 @@
 package dev.dapdac
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.hardware.usb.UsbAccessory
@@ -8,6 +10,7 @@ import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -96,6 +99,16 @@ class MainActivity : ComponentActivity() {
     fun startHotspot() = HotspotHelper.start(this)
     fun stopHotspot() = HotspotHelper.stop()
 
+    fun copyHotspotInfo() {
+        val text = "DACIt Hotspot\n" +
+            "IP: ${Bus.hotspotIp}\n" +
+            "SSID: ${Bus.hotspotSsid}\n" +
+            "Password: ${Bus.hotspotPass}"
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("DACIt hotspot", text))
+        Toast.makeText(this, "Hotspot info copied", Toast.LENGTH_SHORT).show()
+    }
+
     fun startStream() {
         when (Bus.transport) {
             Transport.USB -> {
@@ -148,8 +161,8 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@Composable fun ReceiverScreen(ctx: Context) {
-    val acc = ctx.packageManager.hasSystemFeature("android.hardware.usb.accessory")
+@Composable fun ReceiverScreen(act: MainActivity) {
+    val acc = act.packageManager.hasSystemFeature("android.hardware.usb.accessory")
     StatusCard("Receiver status", Bus.rxStatus)
     Text(
         "Network: enable USB tethering or join the same Wi-Fi, then Start receiver.\n" +
@@ -159,14 +172,29 @@ class MainActivity : ComponentActivity() {
         if (acc) "USB cable mode: supported." else "USB cable mode: not reported by this device.",
         style = MaterialTheme.typography.bodyMedium
     )
-    Button({ val i = Intent(ctx, ReceiverService::class.java)
-             if (Bus.rxOn) ctx.stopService(i) else ctx.startForegroundService(i) },
+    Button({ val i = Intent(act, ReceiverService::class.java)
+             if (Bus.rxOn) act.stopService(i) else act.startForegroundService(i) },
         Modifier.fillMaxWidth().height(56.dp)) { Text(if (Bus.rxOn) "Stop receiver" else "Start receiver") }
+
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-        OutlinedButton({ (ctx as? MainActivity)?.startDirectListen() }, Modifier.weight(1f)) { Text("Listen (Direct)") }
-        OutlinedButton({ (ctx as? MainActivity)?.startHotspot() }, Modifier.weight(1f)) { Text("Start hotspot") }
+        OutlinedButton({ act.startDirectListen() }, Modifier.weight(1f)) { Text("Listen (Direct)") }
+        OutlinedButton({ act.startHotspot() }, Modifier.weight(1f)) { Text("Start hotspot") }
     }
-    OutlinedButton({ (ctx as? MainActivity)?.stopHotspot() }, Modifier.fillMaxWidth()) { Text("Stop hotspot") }
+    OutlinedButton({ act.stopHotspot() }, Modifier.fillMaxWidth()) { Text("Stop hotspot") }
+
+    if (Bus.hotspotIp.isNotBlank()) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Hotspot info", style = MaterialTheme.typography.titleSmall)
+                Text("IP: ${Bus.hotspotIp}", style = MaterialTheme.typography.bodyMedium)
+                Text("SSID: ${Bus.hotspotSsid}", style = MaterialTheme.typography.bodyMedium)
+                Text("Password: ${Bus.hotspotPass}", style = MaterialTheme.typography.bodyMedium)
+                OutlinedButton({ act.copyHotspotInfo() }, Modifier.fillMaxWidth()) {
+                    Text("Copy hotspot info")
+                }
+            }
+        }
+    }
 }
 
 @Composable fun SenderScreen(act: MainActivity) {
@@ -207,9 +235,9 @@ class MainActivity : ComponentActivity() {
                         Text("Connected: ${Bus.directHost}", style = MaterialTheme.typography.bodyMedium)
                 }
                 Transport.HOTSPOT -> {
-                    Text("Start the hotspot on the DAP. The DAP screen shows the SSID and password. " +
-                        "Join it from this phone's Wi-Fi settings, then type the DAP's IP below " +
-                        "(usually 192.168.43.1).", style = MaterialTheme.typography.bodySmall)
+                    Text("On the DAP, tap Start hotspot, then Copy hotspot info. " +
+                        "Join the DAP's Wi-Fi from this phone's system settings, paste the IP below, then Start streaming.",
+                        style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(Bus.hotspotHost, { Bus.hotspotHost = it }, singleLine = true,
                         modifier = Modifier.fillMaxWidth(), label = { Text("DAP hotspot IP") })
                 }
