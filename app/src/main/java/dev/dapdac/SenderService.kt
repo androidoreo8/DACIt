@@ -109,14 +109,16 @@ class SenderService : Service() {
     private fun streamOnce(mp: MediaProjection, transport: Transport, host: String?, usb: String?) {
         val rate = 48000
         val chunk = 1024 * 4
+        // Trimmed usage list: only MEDIA and GAME, no USAGE_UNKNOWN.
         val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
-            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()
+            .build()
+        // Smaller capture buffer: chunk * 2 (~42 ms of stereo 16-bit).
         val rec = AudioRecord.Builder().setAudioPlaybackCaptureConfig(cfg)
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build())
-            .setBufferSizeInBytes(chunk * 4).build()   // <-- was chunk * 16
+            .setBufferSizeInBytes(chunk * 2).build()
         var socket: Socket? = null
         var outStream: OutputStream? = null
         var inp: InputStream? = null
