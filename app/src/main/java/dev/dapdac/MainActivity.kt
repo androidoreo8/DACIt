@@ -52,7 +52,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // Public so the top-level App composable can read it
     var showQr by mutableStateOf(false)
 
     override fun onCreate(b: Bundle?) {
@@ -103,27 +102,42 @@ class MainActivity : ComponentActivity() {
     private fun launchProjection() =
         projection.launch(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
 
+    /** Receiver toggle: only starts/stops the network/USB receiver, not the hotspot. */
     fun toggleReceiver() {
         val i = Intent(this, ReceiverService::class.java)
         if (Bus.rxOn) {
             Bus.rxOn = false
             Bus.rxStatus = "Stopped"
             stopService(i)
-            HotspotHelper.stop()
         } else {
             Bus.rxOn = true
             startForegroundService(i)
         }
     }
 
+    /**
+     * Combined Hotspot toggle: starts both the receiver AND the hotspot together.
+     * Stops both when toggled off.
+     */
     fun toggleHotspot() {
+        val receiverIntent = Intent(this, ReceiverService::class.java)
         if (Bus.hotspotIp.isNotBlank()) {
+            // Stop both
             HotspotHelper.stop()
             Bus.hotspotIp = ""
             Bus.hotspotSsid = ""
             Bus.hotspotPass = ""
-            Bus.rxStatus = "Hotspot stopped"
+            if (Bus.rxOn) {
+                Bus.rxOn = false
+                stopService(receiverIntent)
+            }
+            Bus.rxStatus = "Stopped"
         } else {
+            // Start both: receiver first, then hotspot
+            if (!Bus.rxOn) {
+                Bus.rxOn = true
+                startForegroundService(receiverIntent)
+            }
             HotspotHelper.start(this)
         }
     }
@@ -229,13 +243,14 @@ class MainActivity : ComponentActivity() {
     val acc = act.packageManager.hasSystemFeature("android.hardware.usb.accessory")
     StatusCard("Receiver status", Bus.rxStatus)
     Text(
-        "Network: enable USB tethering or join the same Wi-Fi, then Start receiver.\n" +
         "USB cable: just plug into the source phone and start streaming there.\n" +
-        "Wi-Fi Direct: tap Listen, then connect from the sender.\n" +
-        "Hotspot: tap Start hotspot, then connect from the sender.\n\n" +
+        "Network: enable USB tethering or join the same Wi-Fi, then Start receiver.\n" +
+        "Wi-Fi Direct: tap Listen (Direct), then connect from the sender.\n" +
+        "Hotspot: tap Start hotspot (this also starts the receiver).\n\n" +
         if (acc) "USB cable mode: supported." else "USB cable mode: not reported by this device.",
         style = MaterialTheme.typography.bodyMedium
     )
+
     ToggleButton(
         on = Bus.rxOn,
         onLabel = "Receiver ON — tap to stop",
@@ -261,8 +276,8 @@ class MainActivity : ComponentActivity() {
 
     ToggleButton(
         on = Bus.hotspotIp.isNotBlank(),
-        onLabel = "Hotspot ON — tap to stop",
-        offLabel = "Start hotspot",
+        onLabel = "Hotspot ON — tap to stop (stops receiver too)",
+        offLabel = "Start hotspot (starts receiver + hotspot)",
         onClick = { act.toggleHotspot() }
     )
 
@@ -324,7 +339,7 @@ class MainActivity : ComponentActivity() {
                         Text("Connected: ${Bus.directHost}", style = MaterialTheme.typography.bodyMedium)
                 }
                 Transport.HOTSPOT -> {
-                    Text("On the DAP, tap Start hotspot. Point this phone's camera at the QR on the DAP to join, then type the IP below.",
+                    Text("On the DAP, tap Start hotspot (starts receiver + hotspot). Point this phone's camera at the QR on the DAP to join, then type the IP below.",
                         style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(Bus.hotspotHost, { Bus.hotspotHost = it }, singleLine = true,
                         modifier = Modifier.fillMaxWidth(), label = { Text("DAP hotspot IP") })
