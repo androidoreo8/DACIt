@@ -33,6 +33,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(b)
         requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
         handle(intent)
+        checkExistingAccessory()
         setContent { App(this) }
     }
 
@@ -43,6 +44,14 @@ class MainActivity : ComponentActivity() {
         if (i?.action != UsbManager.ACTION_USB_ACCESSORY_ATTACHED) return
         val acc = i.getParcelableExtra<UsbAccessory>(UsbManager.EXTRA_ACCESSORY) ?: return
         startForegroundService(Intent(this, ReceiverService::class.java).putExtra("acc", acc))
+    }
+
+    /** Fallback: if the accessory broadcast was missed, start the receiver anyway if one is attached. */
+    private fun checkExistingAccessory() {
+        val um = getSystemService(UsbManager::class.java)
+        um.accessoryList?.firstOrNull()?.let { acc ->
+            startForegroundService(Intent(this, ReceiverService::class.java).putExtra("acc", acc))
+        }
     }
 
     fun scan() = Discovery.scan(this) { n, ip ->
