@@ -1,10 +1,13 @@
 package dev.dapdac
 
+import android.app.AlarmManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.*
 import android.os.Build
+import android.os.SystemClock
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import java.io.DataInputStream
@@ -50,6 +53,22 @@ class ReceiverService : Service() {
             Bus.rxStatus = "Receiver already running (network mode)"
         }
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Try to restart the service if the user swipes the app from recents.
+        val restartIntent = Intent(applicationContext, this::class.java)
+        val pendingIntent = PendingIntent.getService(
+            this, 1, restartIntent,
+            PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val alarmManager = getSystemService(AlarmManager::class.java)
+        alarmManager.set(
+            AlarmManager.ELAPSED_REALTIME,
+            SystemClock.elapsedRealtime() + 100,
+            pendingIntent
+        )
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun discoveryLoop() {
@@ -130,7 +149,7 @@ class ReceiverService : Service() {
             .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
             .setBufferSizeInBytes(min * 4)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)  // <-- re-enabled
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
 
         val minFrames = maxOf(min / frame, 1)
@@ -138,11 +157,7 @@ class ReceiverService : Service() {
         if (targetFrames > t.bufferCapacityInFrames) targetFrames = t.bufferCapacityInFrames
         t.setBufferSizeInFrames(targetFrames)
 
-        fun latencyMs(): Int {
-            val frames = t.bufferSizeInFrames
-            return (frames.toLong() * 1000 / rate).toInt()
-        }
-
+        fun latencyMs(): Int = (t.bufferSizeInFrames.toLong() * 1000 / rate).toInt()
         Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms"
 
         val buf = ByteArray(chunk)
