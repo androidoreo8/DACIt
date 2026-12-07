@@ -7,6 +7,12 @@ const val PORT = 7345
 const val DISCO_PORT = 7346
 const val MAGIC = 0x44414331
 
+// Command opcodes sent from DAP → sender on the same socket
+const val CMD_PLAY = 0x01
+const val CMD_PAUSE = 0x02
+const val CMD_NEXT = 0x03
+const val CMD_PREV = 0x04
+
 enum class Transport { USB, NETWORK, DIRECT, HOTSPOT }
 
 object Bus {
