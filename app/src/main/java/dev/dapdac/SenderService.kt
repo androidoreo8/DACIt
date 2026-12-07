@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.*
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -23,13 +24,11 @@ class SenderService : Service() {
     private var muteEffect: DynamicsProcessing? = null
     private var effectSession = 0
 
-    // Listener for the music player's session broadcast
     private val sessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION) return
             val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, 0)
             val pkg = intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME) ?: return
-            // Only mute if we don't already have an effect attached to this session
             if (sessionId != 0 && effectSession != sessionId) {
                 attachMuteEffect(sessionId, pkg)
             }
@@ -45,17 +44,11 @@ class SenderService : Service() {
         val mp = getSystemService(MediaProjectionManager::class.java)
             .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra<Intent>("data")!!)
 
-        // Register for music player session broadcasts
         registerReceiver(sessionReceiver, IntentFilter(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION))
 
-        // Fallback: if the user enabled the mute toggle, keep the old volume-zeroing behavior
-        // as a safety net for apps that don't broadcast (games, YouTube, etc.).
         if (i.getBooleanExtra("mute", true)) {
             val am = getSystemService(AudioManager::class.java)
             prevVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            // Don't zero the volume here anymore. Let the effect handle it.
-            // If the effect fails to attach (app didn't broadcast), the speaker stays loud.
-            // That's the trade-off: apps that don't broadcast won't be muted.
         }
 
         running = true; Bus.txOn = true; Bus.txStatus = "Connecting…"
@@ -63,28 +56,18 @@ class SenderService : Service() {
         return START_NOT_STICKY
     }
 
-    /** Attach a −200 dB DynamicsProcessing effect to the given session. */
     private fun attachMuteEffect(sessionId: Int, pkg: String) {
         try {
-            // Release any previous effect
             muteEffect?.release()
             muteEffect = null
 
             val cfg = DynamicsProcessing.Config.Builder(
                 DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-                2,      // channels (stereo)
-                true,   // preEq in use
-                0,      // no preEq bands
-                true,   // mbc in use
-                0,      // no mbc bands
-                true,   // postEq in use
-                0,      // no postEq bands
-                true    // limiter in use
+                2, true, 0, true, 0, true, 0, true
             ).build()
 
             val dp = DynamicsProcessing(0, sessionId, cfg)
-            // Mute by slamming the input gain to -200 dB
-            dp.setInputGain(-200f)
+            dp.setInputGainAllChannelsTo(-200f)
             dp.enabled = true
             muteEffect = dp
             effectSession = sessionId
