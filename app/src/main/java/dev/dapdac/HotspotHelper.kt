@@ -2,6 +2,7 @@ package dev.dapdac
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.net.wifi.SoftApConfiguration
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -16,15 +17,15 @@ object HotspotHelper {
         val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
 
         if (Build.VERSION.SDK_INT >= 33) {
-            // Android 13+: custom SSID/pass allowed
+            // Android 13+: custom SSID/pass via SoftApConfiguration
             val ssid = Bus.customSsid.ifBlank { "DACIt_${System.currentTimeMillis() % 10000}" }
             val pass = Bus.customPass.ifBlank { "dacit12345" }
             try {
-                val config = WifiManager.LocalOnlyHotspotConfiguration.Builder()
+                val config = SoftApConfiguration.Builder()
                     .setSsid(ssid)
-                    .setPassphrase(pass, WifiManager.SECURITY_TYPE_WPA2_PSK)
+                    .setPassphrase(pass, SoftApConfiguration.SECURITY_TYPE_WPA2_PSK)
                     .build()
-                wm.startLocalOnlyHotspot(config, ctx.mainExecutor, callback(wm))
+                wm.startLocalOnlyHotspotWithConfiguration(config, ctx.mainExecutor, callback(wm))
                 Bus.hotspotSsid = ssid
                 Bus.hotspotPass = pass
             } catch (e: Exception) {
