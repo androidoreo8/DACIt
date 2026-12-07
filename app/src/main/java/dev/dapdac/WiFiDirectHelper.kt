@@ -15,6 +15,14 @@ object WifiDirectHelper {
     private var channel: WifiP2pManager.Channel? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
+    // Track the discovery receiver so we can unregister it
+    private var discoveryReceiver: BroadcastReceiver? = null
+    private var discoveryContext: Context? = null
+
+    // Track the group-formation receiver (used by connect())
+    private var groupReceiver: BroadcastReceiver? = null
+    private var groupContext: Context? = null
+
     fun init(ctx: Context) {
         if (manager == null) {
             manager = ctx.getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
@@ -27,10 +35,15 @@ object WifiDirectHelper {
         init(ctx)
         val m = manager ?: run { Bus.rxStatus = "Wi-Fi Direct not supported"; return }
         val c = channel ?: return
+
+        // Tear down any prior listener to avoid duplicates
+        stopListenInternal(ctx)
+
         m.discoverPeers(c, object : WifiP2pManager.ActionListener {
             override fun onSuccess() { Bus.rxStatus = "Wi-Fi Direct: discovering…" }
             override fun onFailure(reason: Int) { Bus.rxStatus = "Wi-Fi Direct discovery failed: $reason" }
         })
+
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (intent.action != WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION) return
@@ -43,15 +56,36 @@ object WifiDirectHelper {
                 }
             }
         }
+        discoveryReceiver = receiver
+        discoveryContext = ctx.applicationContext
         ctx.registerReceiver(receiver, IntentFilter(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION))
     }
 
-    /**
-     * Sender side. On Android 15+, after the P2P group forms, we must also
-     * requestNetwork() with a WifiNetworkSpecifier for the group-owner SSID.
-     * Without this, the OS refuses to route traffic over a network that
-     * reports "no internet".
-     */
+    /** Cleanly stop listening: cancel any pending connect/discovery and unregister the receiver. */
+    @SuppressLint("MissingPermission")
+    fun stopListen() {
+        stopListenInternal(null)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopListenInternal(ctx: Context?) {
+        val m = manager
+        val c = channel
+        if (m != null && c != null) {
+            try { m.stopPeerDiscovery(c, null) } catch (_: Exception) {}
+            try { m.cancelConnect(c, null) } catch (_: Exception) {}
+            try { m.removeGroup(c, null) } catch (_: Exception) {}
+        }
+        val r = discoveryReceiver
+        val rc = discoveryContext ?: ctx
+        if (r != null && rc != null) {
+            try { rc.unregisterReceiver(r) } catch (_: Exception) {}
+        }
+        discoveryReceiver = null
+        discoveryContext = null
+    }
+
+    /** Sender side: connect to the first peer (assumed to be the DAP). */
     @SuppressLint("MissingPermission")
     fun connect(ctx: Context, onConnected: (String) -> Unit) {
         init(ctx)
@@ -89,9 +123,10 @@ object WifiDirectHelper {
                         val ip = info.groupOwnerAddress?.hostAddress
                         if (ip != null) {
                             ctx.unregisterReceiver(this)
+                            groupReceiver = null
+                            groupContext = null
                             Bus.txStatus = "Wi-Fi Direct: connected to $ip"
                             Bus.directHost = ip
-                            // Android 15 fix: tell the system to use this network even without internet
                             forceNetworkUse(ctx, info.groupOwnerAddress)
                             onConnected(ip)
                         }
@@ -99,14 +134,15 @@ object WifiDirectHelper {
                 }
             }
         }
+        groupReceiver = receiver
+        groupContext = ctx.applicationContext
         ctx.registerReceiver(receiver, IntentFilter(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION))
     }
 
     /**
      * Android 15 refuses to route traffic over a "no internet" network unless
-     * we explicitly request it via WifiNetworkSpecifier. We know the group
-     * owner's SSID only indirectly (the P2P SSID is usually "DIRECT-xx-AndroidShare"),
-     * so we request a network whose SSID starts with "DIRECT-".
+     * we explicitly request it via WifiNetworkSpecifier. We bind to the P2P network
+     * by its SSID pattern (P2P SSIDs start with "DIRECT-").
      */
     private fun forceNetworkUse(ctx: Context, groupOwner: java.net.InetAddress) {
         try {
