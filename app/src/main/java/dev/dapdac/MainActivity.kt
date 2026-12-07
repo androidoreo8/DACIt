@@ -9,8 +9,10 @@ import android.graphics.Bitmap
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -56,13 +58,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
-        val perms = mutableListOf(
-            Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.POST_NOTIFICATIONS
-        )
-        if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-        else perms.add(Manifest.permission.ACCESS_FINE_LOCATION)
-        requestPermissions(perms.toTypedArray(), 1)
+        val perms = mutableListOf<String>()
+        perms.add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        }
+        if (Build.VERSION.SDK_INT <= 32) {
+            perms.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        if (perms.isNotEmpty()) {
+            try { requestPermissions(perms.toTypedArray(), 1) } catch (_: Throwable) {}
+        }
         handle(intent)
         checkExistingAccessory()
         setContent { App(this) }
@@ -102,42 +109,24 @@ class MainActivity : ComponentActivity() {
     private fun launchProjection() =
         projection.launch(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
 
-    /** Receiver toggle: only starts/stops the network/USB receiver, not the hotspot. */
     fun toggleReceiver() {
         val i = Intent(this, ReceiverService::class.java)
         if (Bus.rxOn) {
-            Bus.rxOn = false
-            Bus.rxStatus = "Stopped"
-            stopService(i)
+            Bus.rxOn = false; Bus.rxStatus = "Stopped"; stopService(i)
         } else {
-            Bus.rxOn = true
-            startForegroundService(i)
+            Bus.rxOn = true; startForegroundService(i)
         }
     }
 
-    /**
-     * Combined Hotspot toggle: starts both the receiver AND the hotspot together.
-     * Stops both when toggled off.
-     */
     fun toggleHotspot() {
         val receiverIntent = Intent(this, ReceiverService::class.java)
         if (Bus.hotspotIp.isNotBlank()) {
-            // Stop both
             HotspotHelper.stop()
-            Bus.hotspotIp = ""
-            Bus.hotspotSsid = ""
-            Bus.hotspotPass = ""
-            if (Bus.rxOn) {
-                Bus.rxOn = false
-                stopService(receiverIntent)
-            }
+            Bus.hotspotIp = ""; Bus.hotspotSsid = ""; Bus.hotspotPass = ""
+            if (Bus.rxOn) { Bus.rxOn = false; stopService(receiverIntent) }
             Bus.rxStatus = "Stopped"
         } else {
-            // Start both: receiver first, then hotspot
-            if (!Bus.rxOn) {
-                Bus.rxOn = true
-                startForegroundService(receiverIntent)
-            }
+            if (!Bus.rxOn) { Bus.rxOn = true; startForegroundService(receiverIntent) }
             HotspotHelper.start(this)
         }
     }
@@ -158,14 +147,23 @@ class MainActivity : ComponentActivity() {
     fun openQr() { showQr = true }
     fun closeQr() { showQr = false }
 
+    fun openBatterySettings() {
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName"))
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {}
+        }
+    }
+
     fun toggleSender() {
         if (Bus.txOn) {
-            Bus.txOn = false
-            Bus.txStatus = "Stopped"
+            Bus.txOn = false; Bus.txStatus = "Stopped"
             stopService(Intent(this, SenderService::class.java))
-        } else {
-            startStream()
-        }
+        } else startStream()
     }
 
     fun startStream() {
@@ -222,17 +220,11 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable fun ToggleButton(
-    on: Boolean,
-    onLabel: String,
-    offLabel: String,
-    enabled: Boolean = true,
-    onClick: () -> Unit
+    on: Boolean, onLabel: String, offLabel: String,
+    enabled: Boolean = true, onClick: () -> Unit
 ) {
-    if (on) {
-        Button(onClick, Modifier.fillMaxWidth().height(56.dp)) { Text("● $onLabel") }
-    } else {
-        OutlinedButton(onClick, Modifier.fillMaxWidth().height(56.dp), enabled = enabled) { Text(offLabel) }
-    }
+    if (on) Button(onClick, Modifier.fillMaxWidth().height(56.dp)) { Text("● $onLabel") }
+    else OutlinedButton(onClick, Modifier.fillMaxWidth().height(56.dp), enabled = enabled) { Text(offLabel) }
 }
 
 @Composable fun TransportChip(label: String, selected: Boolean, onClick: () -> Unit) {
@@ -243,44 +235,23 @@ class MainActivity : ComponentActivity() {
     val acc = act.packageManager.hasSystemFeature("android.hardware.usb.accessory")
     StatusCard("Receiver status", Bus.rxStatus)
     Text(
-        "USB cable: just plug into the source phone and start streaming there.\n" +
-        "Network: enable USB tethering or join the same Wi-Fi, then Start receiver.\n" +
+        "USB cable: plug into the source phone and start streaming there.\n" +
+        "Network: USB tethering or same Wi-Fi, then Start receiver.\n" +
         "Wi-Fi Direct: tap Listen (Direct), then connect from the sender.\n" +
         "Hotspot: tap Start hotspot (this also starts the receiver).\n\n" +
         if (acc) "USB cable mode: supported." else "USB cable mode: not reported by this device.",
         style = MaterialTheme.typography.bodyMedium
     )
-
-    ToggleButton(
-        on = Bus.rxOn,
-        onLabel = "Receiver ON — tap to stop",
-        offLabel = "Start receiver",
-        onClick = { act.toggleReceiver() }
-    )
-
+    ToggleButton(Bus.rxOn, "Receiver ON — tap to stop", "Start receiver") { act.toggleReceiver() }
     val directListening = Bus.rxStatus.startsWith("Wi-Fi Direct: discovering") ||
         Bus.rxStatus.startsWith("Wi-Fi Direct: group formed")
-    ToggleButton(
-        on = directListening,
-        onLabel = "Direct listening — tap to stop",
-        offLabel = "Listen (Direct)",
-        onClick = {
-            if (directListening) {
-                act.stopDirectListen()
-                Bus.rxStatus = "Wi-Fi Direct: stopped"
-            } else {
-                act.startDirectListen()
-            }
-        }
-    )
-
-    ToggleButton(
-        on = Bus.hotspotIp.isNotBlank(),
-        onLabel = "Hotspot ON — tap to stop (stops receiver too)",
-        offLabel = "Start hotspot (starts receiver + hotspot)",
-        onClick = { act.toggleHotspot() }
-    )
-
+    ToggleButton(directListening, "Direct listening — tap to stop", "Listen (Direct)") {
+        if (directListening) { act.stopDirectListen(); Bus.rxStatus = "Wi-Fi Direct: stopped" }
+        else act.startDirectListen()
+    }
+    ToggleButton(Bus.hotspotIp.isNotBlank(),
+        "Hotspot ON — tap to stop (stops receiver too)",
+        "Start hotspot (starts receiver + hotspot)") { act.toggleHotspot() }
     if (Bus.hotspotIp.isNotBlank()) {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -289,15 +260,14 @@ class MainActivity : ComponentActivity() {
                 Text("SSID: ${Bus.hotspotSsid}", style = MaterialTheme.typography.bodyMedium)
                 Text("Password: ${Bus.hotspotPass}", style = MaterialTheme.typography.bodyMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton({ act.openQr() }, Modifier.weight(1f)) {
-                        Text("Show QR")
-                    }
-                    OutlinedButton({ act.copyHotspotInfo() }, Modifier.weight(1f)) {
-                        Text("Copy info")
-                    }
+                    OutlinedButton({ act.openQr() }, Modifier.weight(1f)) { Text("Show QR") }
+                    OutlinedButton({ act.copyHotspotInfo() }, Modifier.weight(1f)) { Text("Copy info") }
                 }
             }
         }
+    }
+    OutlinedButton({ act.openBatterySettings() }, Modifier.fillMaxWidth()) {
+        Text("Battery settings (whitelist DACIt)")
     }
 }
 
@@ -333,88 +303,4 @@ class MainActivity : ComponentActivity() {
                     OutlinedButton({ act.scan() }) { Text("Scan for receivers") }
                 }
                 Transport.DIRECT -> {
-                    Text("Tap Start streaming. The sender will discover and join the DAP's Wi-Fi Direct group.",
-                        style = MaterialTheme.typography.bodySmall)
-                    if (Bus.directHost.isNotBlank())
-                        Text("Connected: ${Bus.directHost}", style = MaterialTheme.typography.bodyMedium)
-                }
-                Transport.HOTSPOT -> {
-                    Text("On the DAP, tap Start hotspot (starts receiver + hotspot). Point this phone's camera at the QR on the DAP to join, then type the IP below.",
-                        style = MaterialTheme.typography.bodySmall)
-                    OutlinedTextField(Bus.hotspotHost, { Bus.hotspotHost = it }, singleLine = true,
-                        modifier = Modifier.fillMaxWidth(), label = { Text("DAP hotspot IP") })
-                }
-            }
-        }
-    }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text("Mute phone speaker", style = MaterialTheme.typography.titleMedium)
-            Text("DAC also mutes — Android limitation", style = MaterialTheme.typography.bodySmall)
-        }
-        Switch(Bus.mute, { Bus.mute = it })
-    }
-    val canStart = when (Bus.transport) {
-        Transport.USB -> Bus.usbSel.isNotBlank()
-        Transport.NETWORK -> Bus.target.isNotBlank()
-        Transport.DIRECT -> true
-        Transport.HOTSPOT -> Bus.hotspotHost.isNotBlank()
-    }
-    ToggleButton(
-        on = Bus.txOn,
-        onLabel = "Streaming — tap to stop",
-        offLabel = "Start streaming",
-        enabled = canStart,
-        onClick = { act.toggleSender() }
-    )
-}
-
-@Composable
-fun QrDialog(ssid: String, pass: String, onClose: () -> Unit) {
-    if (ssid.isBlank() || pass.isBlank()) {
-        Dialog(onDismissRequest = onClose) {
-            Card {
-                Column(Modifier.padding(24.dp)) {
-                    Text("Hotspot credentials are empty. Start the hotspot first.")
-                    Spacer(Modifier.height(12.dp))
-                    Button(onClick = onClose) { Text("Close") }
-                }
-            }
-        }
-        return
-    }
-    val payload = "WIFI:T:WPA;S:$ssid;P:$pass;;"
-    val bitmap = remember(payload) { generateQr(payload) }
-    Dialog(onDismissRequest = onClose) {
-        Card {
-            Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Scan with the system camera", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(12.dp))
-                bitmap?.let {
-                    Image(it.asImageBitmap(), contentDescription = "Wi-Fi QR", modifier = Modifier.size(320.dp))
-                } ?: Text("Could not generate QR")
-                Spacer(Modifier.height(8.dp))
-                Text("SSID: $ssid", style = MaterialTheme.typography.bodyMedium)
-                Text("Password: $pass", style = MaterialTheme.typography.bodyMedium)
-                Spacer(Modifier.height(12.dp))
-                Button(onClick = onClose) { Text("Close") }
-            }
-        }
-    }
-}
-
-private fun generateQr(text: String, size: Int = 640): Bitmap? {
-    return try {
-        val hints = mapOf(
-            EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
-            EncodeHintType.MARGIN to 1,
-            EncodeHintType.CHARACTER_SET to "UTF-8"
-        )
-        val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
-        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        for (x in 0 until size) for (y in 0 until size) {
-            bmp.setPixel(x, y, if (matrix.get(x, y)) 0xFF000000.toInt() else 0xFFFFFFFF.toInt())
-        }
-        bmp
-    } catch (e: Exception) { null }
-}
+                   
