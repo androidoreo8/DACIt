@@ -16,6 +16,7 @@ import kotlin.concurrent.thread
 
 class ReceiverService : Service() {
     companion object {
+        var instance: ReceiverService? = null
         private val commandQueue = ConcurrentLinkedQueue<Int>()
         fun sendCommandStatic(cmd: Int) { commandQueue.offer(cmd) }
     }
@@ -213,6 +214,7 @@ class ReceiverService : Service() {
     }
 
     override fun onDestroy() {
+        instance = null
         running = false; Bus.rxOn = false; Bus.rxStatus = "Stopped"
         server?.close(); disco?.close(); commandOut = null
         try { activeSocket?.close() } catch (_: Exception) {}
