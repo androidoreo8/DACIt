@@ -23,6 +23,8 @@ class SenderService : Service() {
     private var prevVol = -1
     private var muteEffect: DynamicsProcessing? = null
     private var effectSession = 0
+    private var cmdReader: Thread? = null
+    private var cmdSocket: Socket? = null
 
     private val sessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -109,20 +111,18 @@ class SenderService : Service() {
     private fun streamOnce(mp: MediaProjection, transport: Transport, host: String?, usb: String?) {
         val rate = 48000
         val chunk = 1024 * 4
-        // Trimmed usage list: only MEDIA and GAME, no USAGE_UNKNOWN.
         val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
-            .build()
-        // Smaller capture buffer: chunk * 2 (~42 ms of stereo 16-bit).
+            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()
         val rec = AudioRecord.Builder().setAudioPlaybackCaptureConfig(cfg)
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build())
-            .setBufferSizeInBytes(chunk * 2).build()
+            .setBufferSizeInBytes(chunk * 16).build()
+
         var socket: Socket? = null
         var outStream: OutputStream? = null
         var inp: InputStream? = null
-        var readerThread: Thread? = null
         try {
             if (transport == Transport.USB) {
                 outStream = UsbLink.open(this, usb ?: throw IOException("usb")) ?: throw IOException("usb")
@@ -130,6 +130,7 @@ class SenderService : Service() {
                 val s = Socket(host, PORT)
                 s.tcpNoDelay = true
                 socket = s
+                cmdSocket = s
                 outStream = s.getOutputStream()
                 inp = s.getInputStream()
             }
@@ -143,9 +144,9 @@ class SenderService : Service() {
                 Transport.HOTSPOT -> "Streaming over hotspot ($host)"
             }
 
-            if (inp != null) {
+            if (inp != null && cmdReader == null) {
                 val input = inp
-                readerThread = thread(name = "cmd-reader") {
+                cmdReader = thread(name = "cmd-reader") {
                     val cmdBuf = ByteArray(1)
                     while (running) {
                         try {
@@ -165,9 +166,6 @@ class SenderService : Service() {
             }
         } finally {
             try { outStream?.close() } catch (_: Exception) {}
-            try { inp?.close() } catch (_: Exception) {}
-            try { socket?.close() } catch (_: Exception) {}
-            readerThread?.interrupt()
             rec.release()
         }
     }
@@ -188,6 +186,10 @@ class SenderService : Service() {
         try { unregisterReceiver(sessionReceiver) } catch (_: Exception) {}
         try { muteEffect?.release() } catch (_: Throwable) {}
         muteEffect = null
+        try { cmdSocket?.close() } catch (_: Exception) {}
+        cmdSocket = null
+        cmdReader?.interrupt()
+        cmdReader = null
         if (prevVol >= 0) getSystemService(AudioManager::class.java).setStreamVolume(AudioManager.STREAM_MUSIC, prevVol, 0)
     }
 }
