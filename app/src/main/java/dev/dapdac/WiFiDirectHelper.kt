@@ -2,10 +2,6 @@ package dev.dapdac
 
 import android.annotation.SuppressLint
 import android.content.*
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
-import android.net.wifi.WifiNetworkSpecifier
 import android.net.wifi.p2p.*
 import android.os.Looper
 import kotlin.concurrent.thread
@@ -13,11 +9,8 @@ import kotlin.concurrent.thread
 object WifiDirectHelper {
     private var manager: WifiP2pManager? = null
     private var channel: WifiP2pManager.Channel? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var discoveryReceiver: BroadcastReceiver? = null
     private var discoveryContext: Context? = null
-    private var groupReceiver: BroadcastReceiver? = null
-    private var groupContext: Context? = null
 
     fun init(ctx: Context) {
         if (manager == null) {
@@ -35,9 +28,6 @@ object WifiDirectHelper {
         stopListenInternal(ctx)
         Bus.directOn = true
 
-        // The receiver's TCP ServerSocket must be bound before a peer can connect to 192.168.49.1:7345.
-        // MainActivity.startDirectListen() already started ReceiverService, but the bind happens on a
-        // worker thread. Give it a beat, then discover.
         Bus.rxStatus = "Wi-Fi Direct: preparing listener…"
         thread {
             Thread.sleep(400)
@@ -102,8 +92,9 @@ object WifiDirectHelper {
                         val dap = peerList?.deviceList?.let { l -> l.firstOrNull { it.status == WifiP2pDevice.AVAILABLE } ?: l.firstOrNull() }
                         if (dap == null) { Bus.txStatus = "Wi-Fi Direct: no peers found"; return@requestPeers }
                         Bus.txStatus = "Wi-Fi Direct: asking ${dap.deviceName} to connect. Accept the prompt on the DAP."
-                        // intent 0 = prefer being the client, so the DAP becomes group owner and we get its IP
-                        val config = WifiP2pConfig().apply { deviceAddress = dap.deviceAddress; groupOwnerIntent = 0 }
+                        // groupOwnerIntent = 15 means "I do NOT want to be group owner" — the DAP wins and
+                        // becomes group owner, so we get its IP as groupOwnerAddress.
+                        val config = WifiP2pConfig().apply { deviceAddress = dap.deviceAddress; groupOwnerIntent = 15 }
                         m.connect(c, config, object : WifiP2pManager.ActionListener {
                             override fun onSuccess() {
                                 Bus.txStatus = "Wi-Fi Direct: connecting…"
@@ -118,7 +109,6 @@ object WifiDirectHelper {
         })
     }
 
-    /** Polls for the group instead of trusting a broadcast that may fire before we register for it. */
     private fun waitForGroup(ctx: Context, m: WifiP2pManager, c: WifiP2pManager.Channel, onConnected: (String) -> Unit) {
         val done = java.util.concurrent.atomic.AtomicBoolean(false)
         thread {
