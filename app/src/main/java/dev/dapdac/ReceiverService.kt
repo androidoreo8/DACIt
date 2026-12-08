@@ -1,13 +1,10 @@
 package dev.dapdac
 
-import android.app.AlarmManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.*
 import android.os.Build
-import android.os.SystemClock
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import java.io.DataInputStream
@@ -17,15 +14,15 @@ import java.net.*
 import kotlin.concurrent.thread
 
 class ReceiverService : Service() {
-    @Volatile private var running = false
-    private var server: ServerSocket? = null
-    private var disco: DatagramSocket? = null
-    @Volatile private var commandOut: OutputStream? = null
-
     companion object {
         @Volatile private var instance: ReceiverService? = null
         fun sendCommandStatic(cmd: Int) { instance?.sendCommand(cmd) }
     }
+
+    @Volatile private var running = false
+    private var server: ServerSocket? = null
+    private var disco: DatagramSocket? = null
+    @Volatile private var commandOut: OutputStream? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -37,14 +34,29 @@ class ReceiverService : Service() {
     fun sendCommand(cmd: Int) {
         val o = commandOut
         if (o == null) {
-            Bus.rxStatus = "No command channel (sender not connected)"
+            Bus.rxStatus = "No command channel — sender not connected"
             return
         }
         try {
-            o.write(cmd); o.flush()
-            Bus.rxStatus = "Sent command $cmd"
-        } catch (e: Exception) {
-            Bus.rxStatus = "Command write failed: ${e.message}"
+            o.write(cmd)
+            o.flush()
+            Bus.rxStatus = "Command sent: $cmd"
+        } catch (t: Throwable) {
+            val msg = buildString {
+                append("Command failed: ")
+                append(t.javaClass.simpleName)
+                append(": ")
+                append(t.message ?: "(no message)")
+                val cause = t.cause
+                if (cause != null) {
+                    append(" / cause ")
+                    append(cause.javaClass.simpleName)
+                    append(": ")
+                    append(cause.message ?: "(no message)")
+                }
+            }
+            Bus.rxStatus = msg
+            commandOut = null
         }
     }
 
@@ -74,21 +86,6 @@ class ReceiverService : Service() {
         return START_STICKY
     }
 
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        val restartIntent = Intent(applicationContext, this::class.java)
-        val pendingIntent = PendingIntent.getService(
-            this, 1, restartIntent,
-            PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val alarmManager = getSystemService(AlarmManager::class.java)
-        alarmManager.set(
-            AlarmManager.ELAPSED_REALTIME,
-            SystemClock.elapsedRealtime() + 100,
-            pendingIntent
-        )
-        super.onTaskRemoved(rootIntent)
-    }
-
     private fun discoveryLoop() {
         try {
             val s = DatagramSocket(DISCO_PORT); disco = s
@@ -114,7 +111,11 @@ class ReceiverService : Service() {
                     if (d.readInt() != MAGIC) return@use
                     commandOut = s.getOutputStream()
                     Bus.rxStatus = "Playing from ${s.inetAddress.hostAddress}"
-                    play(d, d.readInt(), d.readInt())
+                    try {
+                        play(d, d.readInt(), d.readInt())
+                    } catch (t: Throwable) {
+                        Bus.rxStatus = "Play failed: ${t.javaClass.simpleName}: ${t.message ?: "no message"}"
+                    }
                 }
             } catch (e: Exception) { if (!running) break }
         }
@@ -167,7 +168,6 @@ class ReceiverService : Service() {
             .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
             .setBufferSizeInBytes(min * 4)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
 
         val minFrames = maxOf(min / frame, 1)
@@ -176,6 +176,7 @@ class ReceiverService : Service() {
         t.setBufferSizeInFrames(targetFrames)
 
         fun latencyMs(): Int = (t.bufferSizeInFrames.toLong() * 1000 / rate).toInt()
+
         Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms"
 
         val buf = ByteArray(chunk)
@@ -221,6 +222,7 @@ class ReceiverService : Service() {
     override fun onDestroy() {
         running = false; Bus.rxOn = false; Bus.rxStatus = "Stopped"
         server?.close(); disco?.close(); commandOut = null
-        instance = null
+        if (instance == this) instance = null
+        super.onDestroy()
     }
 }
