@@ -11,12 +11,13 @@ import java.io.DataInputStream
 import java.io.FileInputStream
 import java.io.OutputStream
 import java.net.*
+import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.concurrent.thread
 
 class ReceiverService : Service() {
     companion object {
-        @Volatile private var instance: ReceiverService? = null
-        fun sendCommandStatic(cmd: Int) { instance?.sendCommand(cmd) }
+        private val commandQueue = ConcurrentLinkedQueue<Int>()
+        fun sendCommandStatic(cmd: Int) { commandQueue.offer(cmd) }
     }
 
     @Volatile private var running = false
@@ -25,30 +26,7 @@ class ReceiverService : Service() {
     @Volatile private var commandOut: OutputStream? = null
     private var activeSocket: Socket? = null
 
-    override fun onCreate() {
-        super.onCreate()
-        instance = this
-    }
-
     override fun onBind(i: Intent?) = null
-
-    fun sendCommand(cmd: Int) {
-        val o = commandOut
-        if (o == null) {
-            Bus.rxStatus = "No command channel — running=$running"
-            return
-        }
-        try {
-            o.write(cmd)
-            o.flush()
-            Bus.rxStatus = "Command sent: $cmd"
-        } catch (t: Throwable) {
-            val cause = t.cause
-            Bus.rxStatus = "Command failed: ${t.javaClass.simpleName}: ${t.message ?: "no message"}" +
-                (if (cause != null) " / cause ${cause.javaClass.simpleName}: ${cause.message ?: "no message"}" else "")
-            commandOut = null
-        }
-    }
 
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
         goForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK, "Receiver running")
@@ -187,6 +165,23 @@ class ReceiverService : Service() {
                 }
                 t.write(buf, 0, chunk)
 
+                // Drain any queued media commands
+                val co = commandOut
+                if (co != null) {
+                    while (true) {
+                        val cmd = commandQueue.poll() ?: break
+                        try {
+                            co.write(cmd)
+                            co.flush()
+                            Bus.rxStatus = "Command sent: $cmd"
+                        } catch (t2: Throwable) {
+                            Bus.rxStatus = "Command failed: ${t2.javaClass.simpleName}: ${t2.message ?: "no message"}"
+                            commandOut = null
+                            break
+                        }
+                    }
+                }
+
                 val u = t.underrunCount
                 if (u != lastUnder) {
                     lastUnder = u
@@ -217,7 +212,6 @@ class ReceiverService : Service() {
         server?.close(); disco?.close(); commandOut = null
         try { activeSocket?.close() } catch (_: Exception) {}
         activeSocket = null
-        if (instance == this) instance = null
         super.onDestroy()
     }
 }
