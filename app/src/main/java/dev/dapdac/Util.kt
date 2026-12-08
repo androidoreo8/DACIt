@@ -7,7 +7,6 @@ const val PORT = 7345
 const val DISCO_PORT = 7346
 const val MAGIC = 0x44414331
 
-// Command opcodes sent from DAP → sender on the same socket
 const val CMD_PLAY = 0x01
 const val CMD_PAUSE = 0x02
 const val CMD_NEXT = 0x03
@@ -16,6 +15,7 @@ const val CMD_VOL_UP = 0x05
 const val CMD_VOL_DOWN = 0x06
 
 enum class Transport { USB, NETWORK, DIRECT, HOTSPOT }
+enum class RemapMode { Off, MediaOnly, All }
 
 object Bus {
     var rxOn by mutableStateOf(false)
@@ -37,10 +37,11 @@ object Bus {
     var customSsid by mutableStateOf("")
     var customPass by mutableStateOf("")
 
-    /** Sender capture rate. The receiver reads it from the stream header, so no receiver-side change. */
     var sampleRate by mutableStateOf(48000)
-    /** When on, the sender's volume keys and media button are forwarded as remote CMD_* instead of acting locally. */
     var remapButtons by mutableStateOf(false)
+    var rxRemap by mutableStateOf(RemapMode.Off)
+    /** Receiver-side: force minimal AudioTrack buffer, disable adaptive growth. Higher underrun risk on weak links. */
+    var lowLatency by mutableStateOf(false)
 
     var transport by mutableStateOf(Transport.USB)
     var usb: Boolean
@@ -56,7 +57,6 @@ fun Service.goForeground(type: Int, text: String) {
     startForeground(1, n, type)
 }
 
-/** Finds the Network that can reach [host]: the one with a non-default route covering it, else any Wi-Fi network. */
 fun networkFor(ctx: android.content.Context, host: String?, wifiFallback: Boolean = true): android.net.Network? {
     val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
     val addr = try { java.net.InetAddress.getByName(host ?: return null) } catch (_: Exception) { return null }
