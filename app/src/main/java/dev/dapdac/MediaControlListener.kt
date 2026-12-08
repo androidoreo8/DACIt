@@ -14,10 +14,26 @@ class MediaControlListener : NotificationListenerService() {
         @Volatile private var instance: MediaControlListener? = null
         @Volatile private var component: ComponentName? = null
 
-        fun play() { instance?.activeController()?.transportControls?.play() }
-        fun pause() { instance?.activeController()?.transportControls?.pause() }
-        fun next() { instance?.activeController()?.transportControls?.skipToNext() }
-        fun prev() { instance?.activeController()?.transportControls?.skipToPrevious() }
+        fun play(): String {
+            val c = instance?.activeController() ?: return "no controller"
+            c.transportControls?.play()
+            return "sent to ${c.packageName}"
+        }
+        fun pause(): String {
+            val c = instance?.activeController() ?: return "no controller"
+            c.transportControls?.pause()
+            return "sent to ${c.packageName}"
+        }
+        fun next(): String {
+            val c = instance?.activeController() ?: return "no controller"
+            c.transportControls?.skipToNext()
+            return "sent to ${c.packageName}"
+        }
+        fun prev(): String {
+            val c = instance?.activeController() ?: return "no controller"
+            c.transportControls?.skipToPrevious()
+            return "sent to ${c.packageName}"
+        }
 
         /** Best-effort auto-mute: read the active session ID and attach the effect. */
         fun muteCurrentSession(service: SenderService) {
@@ -65,7 +81,15 @@ class MediaControlListener : NotificationListenerService() {
     }
 
     private fun activeController(): MediaController? {
-        if (controller == null) refreshController()
-        return controller
+        val cn = component ?: return controller
+        val msm = getSystemService(MediaSessionManager::class.java)
+        val all = try {
+            msm.getActiveSessions(cn)
+        } catch (_: Throwable) { emptyList() }
+        // Prefer the controller that's actually playing
+        val playing = all.firstOrNull {
+            it.playbackState?.state == android.media.session.PlaybackState.STATE_PLAYING
+        }
+        return playing ?: all.firstOrNull() ?: controller
     }
 }
