@@ -9,11 +9,8 @@ import android.graphics.Bitmap
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjectionManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
-import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -152,23 +149,6 @@ class MainActivity : ComponentActivity() {
     fun openQr() { showQr = true }
     fun closeQr() { showQr = false }
 
-    fun openBatterySettings() {
-        try {
-            val pm = getSystemService(PowerManager::class.java)
-            if (pm.isIgnoringBatteryOptimizations(packageName)) {
-                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-            } else {
-                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
-                intent.data = Uri.parse("package:$packageName")
-                startActivity(intent)
-            }
-        } catch (_: Exception) {
-            try {
-                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-            } catch (_: Exception) {}
-        }
-    }
-
     fun toggleSender() {
         if (Bus.txOn) {
             Bus.txOn = false; Bus.txStatus = "Stopped"
@@ -276,11 +256,12 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-    // Media controls (Pass 1: only works on Network / Direct / Hotspot — not USB)
+
+    // Media controls (network only)
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Media controls", style = MaterialTheme.typography.titleSmall)
-            Text("Sends commands to the source phone. Pass 1 only logs them on the sender — no playback control yet.",
+            Text("Network only. Transport commands log on the sender; volume adjusts the source phone's media volume.",
                 style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton({ act.sendMediaCommand(CMD_PREV) }, Modifier.weight(1f)) { Text("⏮") }
@@ -288,10 +269,11 @@ class MainActivity : ComponentActivity() {
                 OutlinedButton({ act.sendMediaCommand(CMD_PAUSE) }, Modifier.weight(1f)) { Text("⏸") }
                 OutlinedButton({ act.sendMediaCommand(CMD_NEXT) }, Modifier.weight(1f)) { Text("⏭") }
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton({ act.sendMediaCommand(CMD_VOL_DOWN) }, Modifier.weight(1f)) { Text("🔊−") }
+                OutlinedButton({ act.sendMediaCommand(CMD_VOL_UP) }, Modifier.weight(1f)) { Text("🔊+") }
+            }
         }
-    }
-    OutlinedButton({ act.openBatterySettings() }, Modifier.fillMaxWidth()) {
-        Text("Battery settings (whitelist DACIt)")
     }
 }
 
@@ -355,20 +337,6 @@ class MainActivity : ComponentActivity() {
         Transport.HOTSPOT -> Bus.hotspotHost.isNotBlank()
     }
     ToggleButton(Bus.txOn, "Streaming — tap to stop", "Start streaming", canStart) { act.toggleSender() }
-    if (MediaCommandBus.receivedCount > 0) {
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Last remote command", style = MaterialTheme.typography.titleSmall)
-                Text("${MediaCommandBus.lastCommandName} (#${MediaCommandBus.receivedCount})",
-                    style = MaterialTheme.typography.bodyMedium)
-                Text("Pass 1: received, not yet dispatched to a media app.",
-                    style = MaterialTheme.typography.bodySmall)
-            }
-        }
-    }
-    OutlinedButton({ act.openBatterySettings() }, Modifier.fillMaxWidth()) {
-        Text("Battery settings (whitelist DACIt)")
-    }
 }
 
 @Composable
