@@ -46,17 +46,36 @@ Works over USB cable, plain Wi-Fi, USB tethering, Wi-Fi Direct, or a DAP-hosted 
 1. DAP: **Listen (Direct)**.
 2. Source phone: **Direct** tab → **Start streaming**.
 
+## Media controls
+
+The DAP's **Media controls** card has transport buttons (⏮ ▶ ⏸ ⏭) and volume buttons (🔊− 🔊+).
+
+- **Transport buttons** require **Notification Access** on the source phone. They control whatever media app is playing (Spotify, Poweramp, YouTube Music, etc.) via the notification listener. Media controls are **network-only** — USB mode has no command channel.
+- **Volume buttons** adjust the source phone's media volume directly. This works over any transport.
+- The DAP's **physical media buttons** are also wired to the transport commands via a `MediaSession`. They work when DACIt is in the foreground.
+
+### Enabling Notification Access
+
+On first launch, DACIt shows a notification access dialog. Because the app was sideloaded (not installed from Google Play), Android 13+ requires you to allow restricted settings first:
+
+1. Tap **Open app info** in the dialog.
+2. Tap the three-dot menu (⋮) in the top-right and choose **Allow restricted settings**.
+3. Come back, tap **Open notification access**, and enable DACIt.
+
 ## Known limitations
 
-- **Muting the phone also mutes the DAC.** Android's `AudioPlaybackCapture` captures post-volume audio, so volume 0 = silence everywhere. Keep the phone at level 1 minimum. An optional Shizuku mode is planned to lift this.
+- **Android 15 first launch may exit after granting permissions.** The app works on the second launch. This is a known Android 15 quirk with sideloaded apps requesting multiple permissions at once.
+- **Muting the phone also mutes the DAC.** Android's `AudioPlaybackCapture` captures post-volume audio, so volume 0 = silence everywhere. DACIt tries to mute the source app's session directly (via `DynamicsProcessing`), which works for apps that broadcast their session ID — Spotify, Poweramp, YouTube Music, TikTok, and most media apps. Apps that don't broadcast won't be muted. Keep the phone at level 1 minimum as a fallback.
 - **USB cable mode needs a data cable.** Charge-only cables fail the AOA handshake.
 - **Wi-Fi Direct may not work on all Android 15+ devices**, depending on the OEM's Wi-Fi stack.
 - **DRM / capture-opt-out apps** produce silence. Android enforces this; not bypassable.
 - **Hotspot credentials can't be customized** on Android 12 and below (system generates them), and the custom-credential API is restricted to system apps on Android 13+.
+- **Notification Access is required for media controls.** Without it, the transport buttons do nothing. Volume still works.
+- **Physical media buttons** only work while DACIt is in the foreground on the DAP.
 
 ## Build
 
-CI builds a debug APK on every push and uploads `DACIt<version>.apk.zip` as an artifact. To build locally, run `gradle assembleDebug` from the project root. The APK lands at `app/build/outputs/apk/debug/app-debug.apk`.
+CI builds a debug APK on every push and uploads `DACIt0.4.apk.zip` as an artifact. To build locally, run `gradle assembleDebug` from the project root. The APK lands at `app/build/outputs/apk/debug/app-debug.apk`.
 
 ## Roadmap
 
@@ -66,5 +85,11 @@ CI builds a debug APK on every push and uploads `DACIt<version>.apk.zip` as an a
 - [x] Wi-Fi Direct
 - [x] Local-only hotspot + Wi-Fi QR
 - [x] Toggle buttons with visible state
-- [x] Underrun counter in receiver status
-- [x] Media controls to Sender
+- [x] Adaptive latency buffer
+- [x] DynamicsProcessing mute (broadcast-based)
+- [x] Notification Listener media controls
+- [x] Sender-side volume controls
+- [x] Physical media button support
+- [ ] Multiple receivers to sender and vice versa
+- [ ] In-background physical media buttons for DAPs.
+- [ ] Receiver-side remote volume control and mixer for singular and multiple sources.
