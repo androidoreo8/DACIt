@@ -26,6 +26,11 @@ class ReceiverService : Service() {
     @Volatile private var commandOut: OutputStream? = null
     private var activeSocket: Socket? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+    }
+
     override fun onBind(i: Intent?) = null
 
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
