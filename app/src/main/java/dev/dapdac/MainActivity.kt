@@ -310,6 +310,14 @@ class MainActivity : ComponentActivity() {
 
 fun humanize(status: String): String {
     return when {
+        status.startsWith("Connection lost") -> {
+            val why = when {
+                status.contains("Connection refused") -> "the DAP isn't listening"
+                status.contains("UnknownHost") || status.contains("NoRoute") -> "can't reach that IP"
+                else -> "link dropped"
+            }
+            "Connection lost ($why). Retrying automatically…"
+        }
         status.contains("SocketException") || status.contains("Broken pipe") ->
             "Connection lost. Check the cable or Wi-Fi, then tap Start streaming again."
         status.contains("Connection refused") ->

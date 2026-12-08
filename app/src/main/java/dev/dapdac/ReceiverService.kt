@@ -133,10 +133,13 @@ class ReceiverService : Service() {
         }
     }
 
+    private fun avail(d: DataInputStream) = try { d.available() } catch (e: java.io.IOException) { 0 }
+
     private fun play(d: DataInputStream, rate: Int, ch: Int) {
         val mask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val frame = 2 * ch
-        val chunk = 1024 * frame
+        val burst = rate / 100 // 10 ms in frames
+        val chunk = burst * frame
         val min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
 
         val t = AudioTrack.Builder()
@@ -144,11 +147,12 @@ class ReceiverService : Service() {
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
             .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-            .setBufferSizeInBytes(min * 4)
+            .setBufferSizeInBytes(maxOf(min * 4, chunk * 16))
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
 
         val minFrames = maxOf(min / frame, 1)
-        var targetFrames = minFrames * 2
+        var targetFrames = maxOf(minFrames * 2, burst * 3)
         if (targetFrames > t.bufferCapacityInFrames) targetFrames = t.bufferCapacityInFrames
         t.setBufferSizeInFrames(targetFrames)
 
@@ -159,6 +163,7 @@ class ReceiverService : Service() {
         val buf = ByteArray(chunk)
         var lastUnder = 0
         var goodStreak = 0
+        var shrinkAfter = 500 // chunks (~5 s) of clean playback before trying a smaller buffer; backs off after each underrun
         try {
             t.write(ByteArray(chunk * 2), 0, chunk * 2)
             t.play()
@@ -169,6 +174,7 @@ class ReceiverService : Service() {
                     if (n < 0) return
                     got += n
                 }
+                while (avail(d) > chunk * 20) d.skipBytes(chunk) // stalled link: drop >200 ms backlog instead of lagging
                 t.write(buf, 0, chunk)
 
                 // Drain any queued media commands
@@ -192,20 +198,18 @@ class ReceiverService : Service() {
                 if (u != lastUnder) {
                     lastUnder = u
                     goodStreak = 0
+                    shrinkAfter = minOf(shrinkAfter * 2, 6000)
                     val current = t.bufferSizeInFrames
-                    val grown = minOf(current + (chunk / frame), t.bufferCapacityInFrames)
+                    val grown = minOf(current + burst * 2, t.bufferCapacityInFrames)
                     if (grown > current) t.setBufferSizeInFrames(grown)
                     Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms (grew)"
-                } else {
-                    goodStreak++
-                    if (goodStreak > 8) {
-                        goodStreak = 0
-                        val current = t.bufferSizeInFrames
-                        val smaller = maxOf(current - (chunk / frame), minFrames)
-                        if (smaller < current) {
-                            t.setBufferSizeInFrames(smaller)
-                            Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms"
-                        }
+                } else if (++goodStreak > shrinkAfter) {
+                    goodStreak = 0
+                    val current = t.bufferSizeInFrames
+                    val smaller = maxOf(current - burst, minFrames)
+                    if (smaller < current) {
+                        t.setBufferSizeInFrames(smaller)
+                        Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms"
                     }
                 }
             }

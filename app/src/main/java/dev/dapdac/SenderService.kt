@@ -11,6 +11,7 @@ import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import androidx.core.content.ContextCompat
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -25,6 +26,7 @@ class SenderService : Service() {
     private var effectSession = 0
     private var cmdReader: Thread? = null
     private var cmdSocket: Socket? = null
+    private var projection: MediaProjection? = null
 
     private val sessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -55,7 +57,9 @@ class SenderService : Service() {
         }
 
         try {
-            registerReceiver(sessionReceiver, IntentFilter(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION))
+            projection = mp
+            ContextCompat.registerReceiver(this, sessionReceiver,
+                IntentFilter(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION), ContextCompat.RECEIVER_EXPORTED)
         } catch (t: Throwable) {
             Bus.txStatus = "Mute unavailable: ${t.message ?: t.javaClass.simpleName}"
         }
@@ -102,7 +106,7 @@ class SenderService : Service() {
                 break
             } catch (e: Exception) {
                 if (!running) break
-                Bus.txStatus = "Connection lost — retrying in 2s (attempt $attempt)"
+                Bus.txStatus = "Connection lost — retrying in 2s (attempt $attempt): ${e.javaClass.simpleName} ${e.message ?: ""}"
                 Thread.sleep(2000)
             }
         }
@@ -111,7 +115,7 @@ class SenderService : Service() {
 
     private fun streamOnce(mp: MediaProjection, transport: Transport, host: String?, usb: String?) {
         val rate = 48000
-        val chunk = 1024 * 4
+        val chunk = rate / 100 * 4 // 10 ms of stereo 16-bit
         val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -161,13 +165,20 @@ class SenderService : Service() {
 
             rec.startRecording()
             val buf = ByteArray(chunk)
+            var last = System.nanoTime()
             while (running) {
-                val n = rec.read(buf, 0, chunk)
-                if (n > 0) o.write(buf, 0, n)
+                val n = rec.read(buf, 0, chunk, AudioRecord.READ_NON_BLOCKING)
+                val now = System.nanoTime()
+                if (n > 0) { o.write(buf, 0, n); last = now }
+                else if (now - last > 10_000_000L) { // nothing playing: steady silence so the DAC never starves
+                    java.util.Arrays.fill(buf, 0); o.write(buf, 0, chunk); last = now
+                } else Thread.sleep(1)
             }
         } finally {
             try { outStream?.close() } catch (_: Exception) {}
             rec.release()
+            // 2) let the next connection start a fresh command reader
+            cmdReader?.interrupt(); cmdReader = null; cmdSocket = null
         }
     }
 
@@ -194,6 +205,8 @@ class SenderService : Service() {
         muteEffect = null
         try { cmdSocket?.close() } catch (_: Exception) {}
         cmdSocket = null
+        try { projection?.stop() } catch (_: Exception) {}
+        projection = null
         cmdReader?.interrupt()
         cmdReader = null
         if (prevVol >= 0) getSystemService(AudioManager::class.java).setStreamVolume(AudioManager.STREAM_MUSIC, prevVol, 0)
