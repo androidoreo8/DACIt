@@ -1,7 +1,5 @@
 package dev.dapdac
 
-import android.app.AlarmManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -13,7 +11,6 @@ import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
-import android.os.SystemClock
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -26,6 +23,8 @@ class SenderService : Service() {
     private var prevVol = -1
     private var muteEffect: DynamicsProcessing? = null
     private var effectSession = 0
+    private var cmdReader: Thread? = null
+    private var cmdSocket: Socket? = null
 
     private val sessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -67,24 +66,8 @@ class SenderService : Service() {
         }
 
         running = true; Bus.txOn = true; Bus.txStatus = "Connecting…"
-        MediaCommandBus.reset()
         thread { reconnectLoop(mp, transport, host, usb); stopSelf() }
         return START_NOT_STICKY
-    }
-
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        val restartIntent = Intent(applicationContext, this::class.java)
-        val pendingIntent = PendingIntent.getService(
-            this, 2, restartIntent,
-            PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val alarmManager = getSystemService(AlarmManager::class.java)
-        alarmManager.set(
-            AlarmManager.ELAPSED_REALTIME,
-            SystemClock.elapsedRealtime() + 100,
-            pendingIntent
-        )
-        super.onTaskRemoved(rootIntent)
     }
 
     private fun attachMuteEffect(sessionId: Int, pkg: String) {
@@ -131,15 +114,15 @@ class SenderService : Service() {
         val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
-            .build()
+            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()
         val rec = AudioRecord.Builder().setAudioPlaybackCaptureConfig(cfg)
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build())
-            .setBufferSizeInBytes(chunk * 2).build()
+            .setBufferSizeInBytes(chunk * 16).build()
+
         var socket: Socket? = null
         var outStream: OutputStream? = null
         var inp: InputStream? = null
-        var readerThread: Thread? = null
         try {
             if (transport == Transport.USB) {
                 outStream = UsbLink.open(this, usb ?: throw IOException("usb")) ?: throw IOException("usb")
@@ -147,6 +130,7 @@ class SenderService : Service() {
                 val s = Socket(host, PORT)
                 s.tcpNoDelay = true
                 socket = s
+                cmdSocket = s
                 outStream = s.getOutputStream()
                 inp = s.getInputStream()
             }
@@ -160,9 +144,9 @@ class SenderService : Service() {
                 Transport.HOTSPOT -> "Streaming over hotspot ($host)"
             }
 
-            if (inp != null) {
+            if (inp != null && cmdReader == null) {
                 val input = inp
-                readerThread = thread(name = "cmd-reader") {
+                cmdReader = thread(name = "cmd-reader") {
                     val cmdBuf = ByteArray(1)
                     while (running) {
                         try {
@@ -182,17 +166,19 @@ class SenderService : Service() {
             }
         } finally {
             try { outStream?.close() } catch (_: Exception) {}
-            try { inp?.close() } catch (_: Exception) {}
-            try { socket?.close() } catch (_: Exception) {}
-            readerThread?.interrupt()
             rec.release()
         }
     }
 
     private fun handleCommand(cmd: Int) {
-        MediaCommandBus.record(cmd)
-        Bus.txStatus = "Remote: ${MediaCommandBus.lastCommandName} " +
-            "(#${MediaCommandBus.receivedCount})"
+        val name = when (cmd) {
+            CMD_PLAY -> "play"
+            CMD_PAUSE -> "pause"
+            CMD_NEXT -> "next"
+            CMD_PREV -> "prev"
+            else -> "unknown($cmd)"
+        }
+        Bus.txStatus = "Remote: $name (Pass 1 — not wired to media yet)"
     }
 
     override fun onDestroy() {
@@ -200,6 +186,10 @@ class SenderService : Service() {
         try { unregisterReceiver(sessionReceiver) } catch (_: Exception) {}
         try { muteEffect?.release() } catch (_: Throwable) {}
         muteEffect = null
+        try { cmdSocket?.close() } catch (_: Exception) {}
+        cmdSocket = null
+        cmdReader?.interrupt()
+        cmdReader = null
         if (prevVol >= 0) getSystemService(AudioManager::class.java).setStreamVolume(AudioManager.STREAM_MUSIC, prevVol, 0)
     }
 }
