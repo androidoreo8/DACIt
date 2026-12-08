@@ -11,6 +11,7 @@ import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -53,24 +54,44 @@ class MainActivity : ComponentActivity() {
     }
 
     var showQr by mutableStateOf(false)
+    private var isRequestingPermission = false
+    private var notificationGranted by mutableStateOf(false)
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
-        val perms = mutableListOf<String>()
-        perms.add(Manifest.permission.RECORD_AUDIO)
-        if (Build.VERSION.SDK_INT >= 33) {
-            perms.add(Manifest.permission.POST_NOTIFICATIONS)
-            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        if (!isRequestingPermission) {
+            isRequestingPermission = true
+            val perms = mutableListOf<String>()
+            perms.add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= 33) {
+                perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            }
+            if (Build.VERSION.SDK_INT <= 32) {
+                perms.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            if (perms.isNotEmpty()) {
+                try { requestPermissions(perms.toTypedArray(), 1) } catch (_: Throwable) {
+                    isRequestingPermission = false
+                }
+            } else {
+                isRequestingPermission = false
+            }
         }
-        if (Build.VERSION.SDK_INT <= 32) {
-            perms.add(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
-        if (perms.isNotEmpty()) {
-            try { requestPermissions(perms.toTypedArray(), 1) } catch (_: Throwable) {}
-        }
+        notificationGranted = MediaControlListener.isGranted(this)
         handle(intent)
         checkExistingAccessory()
         setContent { App(this) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        notificationGranted = MediaControlListener.isGranted(this)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        isRequestingPermission = false
     }
 
     override fun onNewIntent(i: Intent) { super.onNewIntent(i); handle(i) }
@@ -148,6 +169,12 @@ class MainActivity : ComponentActivity() {
 
     fun openQr() { showQr = true }
     fun closeQr() { showQr = false }
+
+    fun openNotificationSettings() {
+        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+    }
+
+    fun isNotificationGranted(): Boolean = notificationGranted
 
     fun toggleSender() {
         if (Bus.txOn) {
@@ -257,11 +284,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // Media controls (network only)
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Media controls", style = MaterialTheme.typography.titleSmall)
-            Text("Network only. Transport commands log on the sender; volume adjusts the source phone's media volume.",
+            Text("Network only. Transport commands need Notification Access. Volume adjusts the source phone.",
                 style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton({ act.sendMediaCommand(CMD_PREV) }, Modifier.weight(1f)) { Text("⏮") }
@@ -280,6 +306,20 @@ class MainActivity : ComponentActivity() {
 @Composable fun SenderScreen(act: MainActivity) {
     LaunchedEffect(Unit) { act.scan(); act.refreshUsb() }
     StatusCard("Sender status", Bus.txStatus)
+
+    if (!act.isNotificationGranted()) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Notification access needed", style = MaterialTheme.typography.titleSmall)
+                Text("Media controls and reliable mute need Notification Access. Grant it once in Settings.",
+                    style = MaterialTheme.typography.bodySmall)
+                OutlinedButton({ act.openNotificationSettings() }, Modifier.fillMaxWidth()) {
+                    Text("Open notification access settings")
+                }
+            }
+        }
+    }
+
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         TransportChip("USB", Bus.transport == Transport.USB) { Bus.transport = Transport.USB }
         TransportChip("Network", Bus.transport == Transport.NETWORK) { Bus.transport = Transport.NETWORK }
@@ -378,13 +418,3 @@ private fun generateQr(text: String, size: Int = 640): Bitmap? {
         val hints = mapOf(
             EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
             EncodeHintType.MARGIN to 1,
-            EncodeHintType.CHARACTER_SET to "UTF-8"
-        )
-        val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
-        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        for (x in 0 until size) for (y in 0 until size) {
-            bmp.setPixel(x, y, if (matrix.get(x, y)) 0xFF000000.toInt() else 0xFFFFFFFF.toInt())
-        }
-        bmp
-    } catch (e: Exception) { null }
-}
