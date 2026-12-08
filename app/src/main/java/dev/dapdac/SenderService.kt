@@ -63,6 +63,8 @@ class SenderService : Service() {
         if (i.getBooleanExtra("mute", true)) {
             val am = getSystemService(AudioManager::class.java)
             prevVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            // Notification Listener fallback: mute whatever is already playing
+            MediaControlListener.muteCurrentSession(this)
         }
 
         running = true; Bus.txOn = true; Bus.txStatus = "Connecting…"
@@ -70,7 +72,7 @@ class SenderService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun attachMuteEffect(sessionId: Int, pkg: String) {
+    internal fun attachMuteEffect(sessionId: Int, pkg: String) {
         try {
             muteEffect?.release()
             muteEffect = null
@@ -171,24 +173,18 @@ class SenderService : Service() {
     }
 
     private fun handleCommand(cmd: Int) {
-        val name = when (cmd) {
-            CMD_PLAY -> "play"
-            CMD_PAUSE -> "pause"
-            CMD_NEXT -> "next"
-            CMD_PREV -> "prev"
-            CMD_VOL_UP -> "vol_up"
-            CMD_VOL_DOWN -> "vol_down"
-            else -> "unknown($cmd)"
-        }
-        if (cmd == CMD_VOL_UP || cmd == CMD_VOL_DOWN) {
-            val am = getSystemService(AudioManager::class.java)
-            val dir = if (cmd == CMD_VOL_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
-            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
-            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            Bus.txStatus = "Remote: $name → source volume $cur/$max"
-        } else {
-            Bus.txStatus = "Remote: $name (Pass 1 — not wired to media yet)"
+        when (cmd) {
+            CMD_PLAY -> { MediaControlListener.play(); Bus.txStatus = "Remote: play" }
+            CMD_PAUSE -> { MediaControlListener.pause(); Bus.txStatus = "Remote: pause" }
+            CMD_NEXT -> { MediaControlListener.next(); Bus.txStatus = "Remote: next" }
+            CMD_PREV -> { MediaControlListener.prev(); Bus.txStatus = "Remote: prev" }
+            CMD_VOL_UP, CMD_VOL_DOWN -> {
+                val am = getSystemService(AudioManager::class.java)
+                val dir = if (cmd == CMD_VOL_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
+                Bus.txStatus = "Remote: source volume ${am.getStreamVolume(AudioManager.STREAM_MUSIC)}/${am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}"
+            }
+            else -> Bus.txStatus = "Remote: unknown($cmd)"
         }
     }
 
