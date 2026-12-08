@@ -1,8 +1,10 @@
 package dev.dapdac
 
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.service.notification.NotificationListenerService
 import android.util.Log
@@ -17,27 +19,24 @@ class MediaControlListener : NotificationListenerService() {
         fun next() { instance?.activeController()?.transportControls?.skipToNext() }
         fun prev() { instance?.activeController()?.transportControls?.skipToPrevious() }
 
-        /** Auto-mute fix: get the session ID directly from the active controller. */
+        /** Best-effort auto-mute: read the active session ID and attach the effect. */
         fun muteCurrentSession(service: SenderService) {
             val c = instance?.activeController() ?: return
-            val token = c.sessionToken
-            // MediaSession.Token wraps the session ID; extract it via reflection
-            // or use the public getSessionId() if available on the API level.
-            val sessionId = sessionIdOf(token)
-            if (sessionId != 0) service.attachMuteEffect(sessionId, c.packageName)
+            val id = sessionIdOf(c.sessionToken)
+            if (id != 0) service.attachMuteEffect(id, c.packageName)
         }
 
         fun isGranted(ctx: Context): Boolean {
             val cn = ComponentName(ctx, MediaControlListener::class.java)
-            val nm = ctx.getSystemService(android.app.NotificationManager::class.java)
+            val nm = ctx.getSystemService(NotificationManager::class.java)
             return nm.isNotificationListenerAccessGranted(cn)
         }
 
-        private fun sessionIdOf(token: android.media.session.MediaSession.Token): Int {
+        private fun sessionIdOf(token: MediaSession.Token): Int {
             return try {
                 val m = token.javaClass.getMethod("getSessionId")
-                m.invoke(token) as Int
-            } catch (_: Exception) { 0 }
+                (m.invoke(token) as? Int) ?: 0
+            } catch (_: Throwable) { 0 }
         }
     }
 
@@ -62,7 +61,7 @@ class MediaControlListener : NotificationListenerService() {
         val msm = getSystemService(MediaSessionManager::class.java)
         controller = try {
             msm.getActiveSessions(cn).firstOrNull()
-        } catch (_: SecurityException) { null }
+        } catch (_: Throwable) { null }
     }
 
     private fun activeController(): MediaController? {
