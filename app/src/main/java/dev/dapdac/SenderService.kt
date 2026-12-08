@@ -176,9 +176,20 @@ class SenderService : Service() {
             CMD_PAUSE -> "pause"
             CMD_NEXT -> "next"
             CMD_PREV -> "prev"
+            CMD_VOL_UP -> "vol_up"
+            CMD_VOL_DOWN -> "vol_down"
             else -> "unknown($cmd)"
         }
-        Bus.txStatus = "Remote: $name (Pass 1 — not wired to media yet)"
+        if (cmd == CMD_VOL_UP || cmd == CMD_VOL_DOWN) {
+            val am = getSystemService(AudioManager::class.java)
+            val dir = if (cmd == CMD_VOL_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
+            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            Bus.txStatus = "Remote: $name → source volume $cur/$max"
+        } else {
+            Bus.txStatus = "Remote: $name (Pass 1 — not wired to media yet)"
+        }
     }
 
     override fun onDestroy() {
