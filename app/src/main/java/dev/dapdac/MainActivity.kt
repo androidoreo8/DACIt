@@ -10,7 +10,6 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
-import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
 import android.media.session.MediaSession
 import android.net.Uri
@@ -143,11 +142,6 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    /**
-     * Rebuild the MediaSession callbacks. These are the primary routing hooks — both Lenovo and
-     * the F20's system send hardware key events to the active MediaSession first, regardless of
-     * which activity has focus. dispatchKeyEvent is kept only as a fallback.
-     */
     private fun initPhysicalMediaSession() {
         if (physicalMediaSession != null) return
         val session = MediaSession(this, "DACItPhysical")
@@ -159,8 +153,7 @@ class MainActivity : ComponentActivity() {
         session.setMediaButtonReceiver(pending)
         session.setFlags(
             MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
-            MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS or
-            MediaSession.FLAG_EXCLUSIVE_GLOBAL_PRIORITY
+            MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
         )
         session.setCallback(object : MediaSession.Callback() {
             override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
@@ -169,24 +162,12 @@ class MainActivity : ComponentActivity() {
                 if (handleKey(keyEvent.keyCode)) return true
                 return super.onMediaButtonEvent(mediaButtonIntent)
             }
-
-            override fun onAdjustVolume(direction: Int): Unit {
-                val code = when (direction) {
-                    AudioManager.ADJUST_RAISE -> KeyEvent.KEYCODE_VOLUME_UP
-                    AudioManager.ADJUST_LOWER -> KeyEvent.KEYCODE_VOLUME_DOWN
-                    else -> return
-                }
-                if (handleKey(code)) return
-                super.onAdjustVolume(direction)
-            }
         })
         session.isActive = true
         physicalMediaSession = session
     }
 
-    /** Shared routing for both directions. Returns true if the key was consumed. */
     private fun handleKey(code: Int): Boolean {
-        // ---------- Receiver (DAP) side ----------
         if (Bus.rxOn && Bus.rxRemap != RemapMode.Off) {
             val isVolume = code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN
             val isMedia = code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
@@ -220,7 +201,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        // ---------- Sender side ----------
         if (Bus.txOn && Bus.remapButtons) {
             val cmd = when (code) {
                 KeyEvent.KEYCODE_VOLUME_UP -> CMD_VOL_UP
@@ -243,7 +223,6 @@ class MainActivity : ComponentActivity() {
         return false
     }
 
-    /** Fallback for when neither MediaSession callback fires. Only runs when the activity is focused. */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
         return if (handleKey(event.keyCode)) true else super.dispatchKeyEvent(event)
