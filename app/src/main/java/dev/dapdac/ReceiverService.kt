@@ -22,8 +22,18 @@ class ReceiverService : Service() {
     override fun onBind(i: Intent?) = null
 
     fun sendCommand(cmd: Int) {
-        val o = commandOut ?: return
-        try { o.write(cmd); o.flush() } catch (_: Exception) {}
+        val o = commandOut
+        if (o == null) {
+            Bus.rxStatus = "No command channel — sender not connected"
+            return
+        }
+        try {
+            o.write(cmd)
+            o.flush()
+        } catch (t: Throwable) {
+            Bus.rxStatus = "Command send failed: ${t.javaClass.simpleName}: ${t.message ?: "no message"}"
+            commandOut = null
+        }
     }
 
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
@@ -77,7 +87,11 @@ class ReceiverService : Service() {
                     if (d.readInt() != MAGIC) return@use
                     commandOut = s.getOutputStream()
                     Bus.rxStatus = "Playing from ${s.inetAddress.hostAddress}"
-                    play(d, d.readInt(), d.readInt())
+                    try {
+                        play(d, d.readInt(), d.readInt())
+                    } catch (t: Throwable) {
+                        Bus.rxStatus = "Play failed: ${t.javaClass.simpleName}: ${t.message ?: "no message"}"
+                    }
                 }
             } catch (e: Exception) { if (!running) break }
         }
@@ -130,7 +144,6 @@ class ReceiverService : Service() {
             .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
             .setBufferSizeInBytes(min * 4)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)  // <-- re-enabled
             .build()
 
         val minFrames = maxOf(min / frame, 1)
@@ -138,10 +151,7 @@ class ReceiverService : Service() {
         if (targetFrames > t.bufferCapacityInFrames) targetFrames = t.bufferCapacityInFrames
         t.setBufferSizeInFrames(targetFrames)
 
-        fun latencyMs(): Int {
-            val frames = t.bufferSizeInFrames
-            return (frames.toLong() * 1000 / rate).toInt()
-        }
+        fun latencyMs(): Int = (t.bufferSizeInFrames.toLong() * 1000 / rate).toInt()
 
         Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms"
 
