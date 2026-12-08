@@ -131,9 +131,9 @@ class ReceiverService : Service() {
                 Bus.rxStatus = "USB: bad magic, not our stream"
                 return
             }
-            commandOut = null
+            commandOut = java.io.FileOutputStream(it.fileDescriptor) // media commands go back to the phone over the cable
             Bus.rxStatus = "Playing over USB cable"
-            play(d, d.readInt(), d.readInt())
+            try { play(d, d.readInt(), d.readInt()) } finally { commandOut = null }
         }
     }
 

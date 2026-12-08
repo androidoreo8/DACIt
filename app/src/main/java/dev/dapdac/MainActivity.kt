@@ -233,7 +233,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    fun startDirectListen() = WifiDirectHelper.listen(this)
+    fun startDirectListen() {
+        if (!Bus.rxOn) { Bus.rxOn = true; startForegroundService(Intent(this, ReceiverService::class.java)) } // Direct needs the TCP listener too
+        WifiDirectHelper.listen(this)
+    }
     fun stopDirectListen() = WifiDirectHelper.stopListen()
 
     fun sendMediaCommand(cmd: Int) {
@@ -402,8 +405,7 @@ fun humanize(status: String): String {
         style = MaterialTheme.typography.bodyMedium
     )
     ToggleButton(Bus.rxOn, "Receiver ON — tap to stop", "Start receiver") { act.toggleReceiver() }
-    val directListening = Bus.rxStatus.startsWith("Wi-Fi Direct: discovering") ||
-        Bus.rxStatus.startsWith("Wi-Fi Direct: group formed")
+    val directListening = Bus.directOn
     ToggleButton(directListening, "Direct listening — tap to stop", "Listen (Direct)") {
         if (directListening) { act.stopDirectListen(); Bus.rxStatus = "Wi-Fi Direct: stopped" }
         else act.startDirectListen()
@@ -429,7 +431,7 @@ fun humanize(status: String): String {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Media controls", style = MaterialTheme.typography.titleSmall)
-            Text("Network only. Transport commands need Notification Access. Volume adjusts the source phone.",
+            Text("Works over every transport. Transport commands need Notification Access. Volume adjusts the source phone.",
                 style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton({ act.sendMediaCommand(CMD_PREV) }, Modifier.weight(1f)) { Text("⏮") }
@@ -494,7 +496,7 @@ fun humanize(status: String): String {
                     OutlinedButton({ act.scan() }) { Text("Scan for receivers") }
                 }
                 Transport.DIRECT -> {
-                    Text("Tap Start streaming. The sender will discover and join the DAP's Wi-Fi Direct group.",
+                    Text("Tap Start streaming. The sender will discover and join the DAP's Wi-Fi Direct group. Accept the invitation prompt on the DAP when it appears.",
                         style = MaterialTheme.typography.bodySmall)
                     if (Bus.directHost.isNotBlank())
                         Text("Connected: ${Bus.directHost}", style = MaterialTheme.typography.bodyMedium)

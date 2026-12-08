@@ -29,6 +29,7 @@ object Bus {
     val usbDevs = mutableStateListOf<Pair<String, String>>()
     val found = mutableStateListOf<Pair<String, String>>()
     var directHost by mutableStateOf("")
+    var directOn by mutableStateOf(false)
     var hotspotHost by mutableStateOf("")
     var hotspotSsid by mutableStateOf("")
     var hotspotPass by mutableStateOf("")
@@ -51,10 +52,10 @@ fun Service.goForeground(type: Int, text: String) {
 }
 
 /** Finds the Network that can reach [host]: the one with a non-default route covering it, else any Wi-Fi network. */
-fun networkFor(ctx: android.content.Context, host: String?): android.net.Network? {
+fun networkFor(ctx: android.content.Context, host: String?, wifiFallback: Boolean = true): android.net.Network? {
     val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
     val addr = try { java.net.InetAddress.getByName(host ?: return null) } catch (_: Exception) { return null }
     @Suppress("DEPRECATION") val all = cm.allNetworks
     return all.firstOrNull { n -> cm.getLinkProperties(n)?.routes?.any { it.matches(addr) && !it.isDefaultRoute } == true }
-        ?: all.firstOrNull { cm.getNetworkCapabilities(it)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true }
+        ?: if (wifiFallback) all.firstOrNull { cm.getNetworkCapabilities(it)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true } else null
 }

@@ -33,6 +33,7 @@ object WifiDirectHelper {
         val c = channel ?: return
 
         stopListenInternal(ctx)
+        Bus.directOn = true
 
         m.discoverPeers(c, object : WifiP2pManager.ActionListener {
             override fun onSuccess() { Bus.rxStatus = "Wi-Fi Direct: discovering…" }
@@ -58,6 +59,7 @@ object WifiDirectHelper {
 
     @SuppressLint("MissingPermission")
     fun stopListen() {
+        Bus.directOn = false
         stopListenInternal(null)
     }
 
@@ -90,9 +92,11 @@ object WifiDirectHelper {
                 thread {
                     Thread.sleep(2000)
                     m.requestPeers(c) { peerList ->
-                        val dap = peerList?.deviceList?.firstOrNull()
+                        val dap = peerList?.deviceList?.let { l -> l.firstOrNull { it.status == WifiP2pDevice.AVAILABLE } ?: l.firstOrNull() }
                         if (dap == null) { Bus.txStatus = "Wi-Fi Direct: no peers found"; return@requestPeers }
-                        val config = WifiP2pConfig().apply { deviceAddress = dap.deviceAddress }
+                        Bus.txStatus = "Wi-Fi Direct: asking ${dap.deviceName} to connect. Accept the prompt on the DAP."
+                        // intent 0 = prefer being the client, so the DAP becomes group owner and we get its IP
+                        val config = WifiP2pConfig().apply { deviceAddress = dap.deviceAddress; groupOwnerIntent = 0 }
                         m.connect(c, config, object : WifiP2pManager.ActionListener {
                             override fun onSuccess() {
                                 Bus.txStatus = "Wi-Fi Direct: connecting…"
@@ -107,29 +111,29 @@ object WifiDirectHelper {
         })
     }
 
+    /** Polls for the group instead of trusting a broadcast that may fire before we register for it. */
     private fun waitForGroup(ctx: Context, m: WifiP2pManager, c: WifiP2pManager.Channel, onConnected: (String) -> Unit) {
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context, intent: Intent) {
-                if (intent.action != WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION) return
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        thread {
+            repeat(60) {
+                if (done.get()) return@thread
+                Thread.sleep(750)
                 m.requestConnectionInfo(c) { info ->
-                    if (info.groupFormed && !info.isGroupOwner) {
+                    if (!info.groupFormed || done.get()) return@requestConnectionInfo
+                    if (info.isGroupOwner) {
+                        Bus.txStatus = "Wi-Fi Direct: roles reversed (this phone became group owner). Tap Stop, then try again."
+                    } else {
                         val ip = info.groupOwnerAddress?.hostAddress
-                        if (ip != null) {
-                            ctx.unregisterReceiver(this)
-                            groupReceiver = null
-                            groupContext = null
+                        if (ip != null && done.compareAndSet(false, true)) {
                             Bus.txStatus = "Wi-Fi Direct: connected to $ip"
                             Bus.directHost = ip
-                            forceNetworkUse(ctx, info.groupOwnerAddress)
                             onConnected(ip)
                         }
                     }
                 }
             }
+            if (!done.get()) Bus.txStatus = "Wi-Fi Direct: timed out. Did the DAP show an invitation prompt?"
         }
-        groupReceiver = receiver
-        groupContext = ctx.applicationContext
-        ctx.registerReceiver(receiver, IntentFilter(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION))
     }
 
     private fun forceNetworkUse(ctx: Context, groupOwner: java.net.InetAddress) {

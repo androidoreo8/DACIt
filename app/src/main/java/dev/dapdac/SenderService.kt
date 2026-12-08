@@ -135,7 +135,7 @@ class SenderService : Service() {
             } else {
                 // Hotspot has no internet, so Android keeps mobile data as the default network and routes
                 // 192.168.x.x nowhere (ENETUNREACH). Open the socket on the Wi-Fi network itself instead.
-                val net = if (transport == Transport.HOTSPOT) networkFor(this, host) else null
+                val net = when (transport) { Transport.HOTSPOT -> networkFor(this, host); Transport.DIRECT -> networkFor(this, host, false); else -> null }
                 if (transport == Transport.HOTSPOT && net == null)
                     throw IOException("this phone isn't connected to the DAP's hotspot Wi-Fi (no route to $host)")
                 val s = if (net != null) net.socketFactory.createSocket(host ?: throw IOException("no host"), PORT) else Socket(host, PORT)
@@ -146,6 +146,7 @@ class SenderService : Service() {
                 inp = s.getInputStream()
             }
 
+            (outStream as? UsbOut)?.let { inp = it.input() } // USB: commands come back over the bulk IN endpoint
             val o: OutputStream = outStream ?: throw IOException("no output stream")
             o.write(ByteBuffer.allocate(12).putInt(MAGIC).putInt(rate).putInt(2).array())
             Bus.txStatus = when (transport) {
