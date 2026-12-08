@@ -98,7 +98,21 @@ class MainActivity : ComponentActivity() {
         try { initPhysicalMediaSession() } catch (_: Throwable) {}
         handle(intent)
         checkExistingAccessory()
-        setContent { App(this) }
+        try {
+            setContent { App(this) }
+        } catch (t: Throwable) {
+            android.util.Log.e("DACIt", "Compose crash", t)
+            setContent {
+                MaterialTheme {
+                    Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("DACIt couldn't start.", style = MaterialTheme.typography.titleLarge)
+                        Text("${t.javaClass.simpleName}: ${t.message ?: "no message"}",
+                            style = MaterialTheme.typography.bodyMedium)
+                        Button({ recreate() }) { Text("Restart") }
+                    }
+                }
+            }
+        }
     }
 
     override fun onResume() {
