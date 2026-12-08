@@ -1,6 +1,7 @@
 package dev.dapdac
 
 import android.Manifest
+import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -9,9 +10,11 @@ import android.graphics.Bitmap
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjectionManager
+import android.media.session.MediaSession
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -54,8 +57,11 @@ class MainActivity : ComponentActivity() {
     }
 
     var showQr by mutableStateOf(false)
+    var showNotificationPrompt by mutableStateOf(false)
     private var isRequestingPermission = false
     private var notificationGranted by mutableStateOf(false)
+    private var physicalMediaSession: MediaSession? = null
+    private var isPlaying = false
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -79,6 +85,8 @@ class MainActivity : ComponentActivity() {
             }
         }
         notificationGranted = MediaControlListener.isGranted(this)
+        if (!notificationGranted) showNotificationPrompt = true
+        initPhysicalMediaSession()
         handle(intent)
         checkExistingAccessory()
         setContent { App(this) }
@@ -96,6 +104,22 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(i: Intent) { super.onNewIntent(i); handle(i) }
 
+    override fun onStart() {
+        super.onStart()
+        physicalMediaSession?.isActive = true
+    }
+
+    override fun onStop() {
+        physicalMediaSession?.isActive = false
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        physicalMediaSession?.release()
+        physicalMediaSession = null
+        super.onDestroy()
+    }
+
     private fun handle(i: Intent?) {
         if (i?.action != UsbManager.ACTION_USB_ACCESSORY_ATTACHED) return
         val acc = i.getParcelableExtra<UsbAccessory>(UsbManager.EXTRA_ACCESSORY) ?: return
@@ -107,6 +131,39 @@ class MainActivity : ComponentActivity() {
         um.accessoryList?.firstOrNull()?.let { acc ->
             startForegroundService(Intent(this, ReceiverService::class.java).putExtra("acc", acc))
         }
+    }
+
+    private fun initPhysicalMediaSession() {
+        if (physicalMediaSession != null) return
+        val session = MediaSession(this, "DACItPhysical")
+        val mediaButtonIntent = Intent(Intent.ACTION_MEDIA_BUTTON).setClass(this, MainActivity::class.java)
+        val pending = PendingIntent.getActivity(
+            this, 0, mediaButtonIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        )
+        session.setMediaButtonReceiver(pending)
+        session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
+        session.setCallback(object : MediaSession.Callback() {
+            override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                val keyEvent = mediaButtonIntent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
+                if (keyEvent?.action == KeyEvent.ACTION_DOWN) {
+                    when (keyEvent.keyCode) {
+                        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                            if (isPlaying) { sendMediaCommand(CMD_PAUSE); isPlaying = false }
+                            else { sendMediaCommand(CMD_PLAY); isPlaying = true }
+                            return true
+                        }
+                        KeyEvent.KEYCODE_MEDIA_PLAY -> { sendMediaCommand(CMD_PLAY); isPlaying = true; return true }
+                        KeyEvent.KEYCODE_MEDIA_PAUSE -> { sendMediaCommand(CMD_PAUSE); isPlaying = false; return true }
+                        KeyEvent.KEYCODE_MEDIA_NEXT -> { sendMediaCommand(CMD_NEXT); return true }
+                        KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { sendMediaCommand(CMD_PREV); return true }
+                    }
+                }
+                return super.onMediaButtonEvent(mediaButtonIntent)
+            }
+        })
+        session.isActive = true
+        physicalMediaSession = session
     }
 
     fun scan() = Discovery.scan(this) { n, ip ->
@@ -226,6 +283,15 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (act.showQr) QrDialog(Bus.hotspotSsid, Bus.hotspotPass, onClose = { act.closeQr() })
+        if (act.showNotificationPrompt) {
+            NotificationAccessDialog(
+                onDismiss = { act.showNotificationPrompt = false },
+                onOpenSettings = {
+                    act.showNotificationPrompt = false
+                    act.openNotificationSettings()
+                }
+            )
+        }
     }
 }
 
@@ -408,6 +474,26 @@ fun QrDialog(ssid: String, pass: String, onClose: () -> Unit) {
                 Text("Password: $pass", style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(12.dp))
                 Button(onClick = onClose) { Text("Close") }
+            }
+        }
+    }
+}
+
+@Composable
+fun NotificationAccessDialog(onDismiss: () -> Unit, onOpenSettings: () -> Unit) {
+    Dialog(onDismissRequest = onDismiss) {
+        Card {
+            Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Enable notification access", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "DACIt needs Notification Access to control playback (play/pause/next) and to reliably mute the source phone while streaming. " +
+                    "Android doesn't show a popup for this permission. Tap below, find DACIt in the list, and turn it on.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onDismiss, Modifier.weight(1f)) { Text("Later") }
+                    Button(onOpenSettings, Modifier.weight(1f)) { Text("Open settings") }
+                }
             }
         }
     }
