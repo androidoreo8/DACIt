@@ -163,6 +163,7 @@ class ReceiverService : Service() {
         val buf = ByteArray(chunk)
         var lastUnder = 0
         var goodStreak = 0
+        var drops = 0
         var shrinkAfter = 500 // chunks (~5 s) of clean playback before trying a smaller buffer; backs off after each underrun
         try {
             t.write(ByteArray(chunk * 2), 0, chunk * 2)
@@ -174,7 +175,7 @@ class ReceiverService : Service() {
                     if (n < 0) return
                     got += n
                 }
-                while (avail(d) > chunk * 20) d.skipBytes(chunk) // stalled link: drop >200 ms backlog instead of lagging
+                while (avail(d) > chunk * 20) { d.skipBytes(chunk); drops++ } // stalled link: drop >200 ms backlog instead of lagging
                 t.write(buf, 0, chunk)
 
                 // Drain any queued media commands
@@ -202,14 +203,14 @@ class ReceiverService : Service() {
                     val current = t.bufferSizeInFrames
                     val grown = minOf(current + burst * 2, t.bufferCapacityInFrames)
                     if (grown > current) t.setBufferSizeInFrames(grown)
-                    Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms (grew)"
+                    Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms · underruns $lastUnder · drops $drops (grew)"
                 } else if (++goodStreak > shrinkAfter) {
                     goodStreak = 0
                     val current = t.bufferSizeInFrames
                     val smaller = maxOf(current - burst, minFrames)
                     if (smaller < current) {
                         t.setBufferSizeInFrames(smaller)
-                        Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms"
+                        Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms · underruns $lastUnder · drops $drops"
                     }
                 }
             }

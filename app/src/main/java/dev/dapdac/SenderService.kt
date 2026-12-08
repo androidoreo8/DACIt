@@ -165,13 +165,15 @@ class SenderService : Service() {
 
             rec.startRecording()
             val buf = ByteArray(chunk)
-            var last = System.nanoTime()
+            var lastData = System.nanoTime()
+            var lastSilence = 0L
             while (running) {
                 val n = rec.read(buf, 0, chunk, AudioRecord.READ_NON_BLOCKING)
                 val now = System.nanoTime()
-                if (n > 0) { o.write(buf, 0, n); last = now }
-                else if (now - last > 10_000_000L) { // nothing playing: steady silence so the DAC never starves
-                    java.util.Arrays.fill(buf, 0); o.write(buf, 0, chunk); last = now
+                if (n > 0) { o.write(buf, 0, n); lastData = now }
+                else if (now - lastData > 250_000_000L && now - lastSilence >= 10_000_000L) {
+                    // truly idle (>250 ms of nothing): steady silence so the DAC never starves
+                    java.util.Arrays.fill(buf, 0); o.write(buf, 0, chunk); lastSilence = now
                 } else Thread.sleep(1)
             }
         } finally {
