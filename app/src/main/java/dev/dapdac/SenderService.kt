@@ -133,7 +133,12 @@ class SenderService : Service() {
                 outStream = UsbLink.open(this, usb ?: throw IOException("no USB device name"))
                     ?: throw IOException("could not open the USB accessory (no bulk OUT endpoint, or permission lost)")
             } else {
-                val s = Socket(host, PORT)
+                // Hotspot has no internet, so Android keeps mobile data as the default network and routes
+                // 192.168.x.x nowhere (ENETUNREACH). Open the socket on the Wi-Fi network itself instead.
+                val net = if (transport == Transport.HOTSPOT) networkFor(this, host) else null
+                if (transport == Transport.HOTSPOT && net == null)
+                    throw IOException("this phone isn't connected to the DAP's hotspot Wi-Fi (no route to $host)")
+                val s = if (net != null) net.socketFactory.createSocket(host ?: throw IOException("no host"), PORT) else Socket(host, PORT)
                 s.tcpNoDelay = true
                 socket = s
                 cmdSocket = s

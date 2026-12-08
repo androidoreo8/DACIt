@@ -2,7 +2,7 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
     namespace = "dev.dapdac"
     compileSdk = 34
-    defaultConfig { applicationId = "dev.dapdac"; minSdk = 29; targetSdk = 34; versionCode = 9; versionName = "0.4.4" }
+    defaultConfig { applicationId = "dev.dapdac"; minSdk = 29; targetSdk = 34; versionCode = 10; versionName = "0.4.5" }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
