@@ -23,6 +23,7 @@ class ReceiverService : Service() {
     private var server: ServerSocket? = null
     private var disco: DatagramSocket? = null
     @Volatile private var commandOut: OutputStream? = null
+    private var activeSocket: Socket? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -34,7 +35,7 @@ class ReceiverService : Service() {
     fun sendCommand(cmd: Int) {
         val o = commandOut
         if (o == null) {
-            Bus.rxStatus = "No command channel — sender not connected"
+            Bus.rxStatus = "No command channel — running=$running"
             return
         }
         try {
@@ -42,20 +43,9 @@ class ReceiverService : Service() {
             o.flush()
             Bus.rxStatus = "Command sent: $cmd"
         } catch (t: Throwable) {
-            val msg = buildString {
-                append("Command failed: ")
-                append(t.javaClass.simpleName)
-                append(": ")
-                append(t.message ?: "(no message)")
-                val cause = t.cause
-                if (cause != null) {
-                    append(" / cause ")
-                    append(cause.javaClass.simpleName)
-                    append(": ")
-                    append(cause.message ?: "(no message)")
-                }
-            }
-            Bus.rxStatus = msg
+            val cause = t.cause
+            Bus.rxStatus = "Command failed: ${t.javaClass.simpleName}: ${t.message ?: "no message"}" +
+                (if (cause != null) " / cause ${cause.javaClass.simpleName}: ${cause.message ?: "no message"}" else "")
             commandOut = null
         }
     }
@@ -105,20 +95,23 @@ class ReceiverService : Service() {
         while (running) {
             Bus.rxStatus = "Waiting for a sender…"
             try {
-                server!!.accept().use { s ->
-                    s.tcpNoDelay = true
-                    val d = DataInputStream(s.getInputStream().buffered(65536))
-                    if (d.readInt() != MAGIC) return@use
-                    commandOut = s.getOutputStream()
-                    Bus.rxStatus = "Playing from ${s.inetAddress.hostAddress}"
-                    try {
-                        play(d, d.readInt(), d.readInt())
-                    } catch (t: Throwable) {
-                        Bus.rxStatus = "Play failed: ${t.javaClass.simpleName}: ${t.message ?: "no message"}"
-                    }
+                val s = server!!.accept()
+                s.tcpNoDelay = true
+                val d = DataInputStream(s.getInputStream().buffered(65536))
+                if (d.readInt() != MAGIC) { s.close(); continue }
+                try { activeSocket?.close() } catch (_: Exception) {}
+                activeSocket = s
+                commandOut = s.getOutputStream()
+                Bus.rxStatus = "Playing from ${s.inetAddress.hostAddress}"
+                try {
+                    play(d, d.readInt(), d.readInt())
+                } catch (t: Throwable) {
+                    Bus.rxStatus = "Play failed: ${t.javaClass.simpleName}: ${t.message ?: "no message"}"
                 }
             } catch (e: Exception) { if (!running) break }
         }
+        try { activeSocket?.close() } catch (_: Exception) {}
+        activeSocket = null
         commandOut = null
         if (Bus.rxStatus.startsWith("Waiting for a sender")) Bus.rxStatus = "Network listener stopped"
     }
@@ -222,6 +215,8 @@ class ReceiverService : Service() {
     override fun onDestroy() {
         running = false; Bus.rxOn = false; Bus.rxStatus = "Stopped"
         server?.close(); disco?.close(); commandOut = null
+        try { activeSocket?.close() } catch (_: Exception) {}
+        activeSocket = null
         if (instance == this) instance = null
         super.onDestroy()
     }
