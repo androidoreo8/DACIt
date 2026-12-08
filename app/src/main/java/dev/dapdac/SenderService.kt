@@ -156,16 +156,17 @@ class SenderService : Service() {
                 Transport.HOTSPOT -> "Streaming over hotspot ($host)"
             }
 
-            if (inp != null && cmdReader == null) {
-                val input = inp
-                cmdReader = thread(name = "cmd-reader") {
-                    val cmdBuf = ByteArray(1)
-                    while (running) {
-                        try {
-                            val n = input.read(cmdBuf)
-                            if (n < 0) break
-                            if (n == 1) handleCommand(cmdBuf[0].toInt() and 0xFF)
-                        } catch (_: IOException) { break }
+            if (cmdReader == null) {
+                inp?.let { input ->
+                    cmdReader = thread(name = "cmd-reader") {
+                        val cmdBuf = ByteArray(1)
+                        while (running) {
+                            try {
+                                val n = input.read(cmdBuf)
+                                if (n < 0) break
+                                if (n == 1) handleCommand(cmdBuf[0].toInt() and 0xFF)
+                            } catch (_: IOException) { break }
+                        }
                     }
                 }
             }
