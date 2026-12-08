@@ -66,28 +66,36 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
-        if (!isRequestingPermission) {
-            isRequestingPermission = true
-            val perms = mutableListOf<String>()
-            perms.add(Manifest.permission.RECORD_AUDIO)
-            if (Build.VERSION.SDK_INT >= 33) {
-                perms.add(Manifest.permission.POST_NOTIFICATIONS)
-                perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-            }
-            if (Build.VERSION.SDK_INT <= 32) {
-                perms.add(Manifest.permission.ACCESS_FINE_LOCATION)
-            }
-            if (perms.isNotEmpty()) {
-                try { requestPermissions(perms.toTypedArray(), 1) } catch (_: Throwable) {
-                    isRequestingPermission = false
+        try {
+            if (!isRequestingPermission) {
+                val wanted = mutableListOf<String>()
+                wanted.add(Manifest.permission.RECORD_AUDIO)
+                if (Build.VERSION.SDK_INT >= 33) {
+                    wanted.add(Manifest.permission.POST_NOTIFICATIONS)
+                    wanted.add(Manifest.permission.NEARBY_WIFI_DEVICES)
                 }
-            } else {
-                isRequestingPermission = false
+                if (Build.VERSION.SDK_INT <= 32) {
+                    wanted.add(Manifest.permission.ACCESS_FINE_LOCATION)
+                }
+                val missing = wanted.filter {
+                    checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                }
+                if (missing.isNotEmpty()) {
+                    isRequestingPermission = true
+                    try {
+                        requestPermissions(missing.toTypedArray(), 1)
+                    } catch (t: Throwable) {
+                        isRequestingPermission = false
+                        Bus.txStatus = "Permission request failed: ${t.message ?: t.javaClass.simpleName}"
+                    }
+                }
             }
+        } catch (t: Throwable) {
+            Bus.txStatus = "Startup permission error: ${t.message ?: t.javaClass.simpleName}"
         }
-        notificationGranted = MediaControlListener.isGranted(this)
+        notificationGranted = try { MediaControlListener.isGranted(this) } catch (_: Throwable) { false }
         if (!notificationGranted) showNotificationPrompt = true
-        initPhysicalMediaSession()
+        try { initPhysicalMediaSession() } catch (_: Throwable) {}
         handle(intent)
         checkExistingAccessory()
         setContent { App(this) }
@@ -95,7 +103,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        notificationGranted = MediaControlListener.isGranted(this)
+        notificationGranted = try { MediaControlListener.isGranted(this) } catch (_: Throwable) { false }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
@@ -277,6 +285,26 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+fun humanize(status: String): String {
+    return when {
+        status.contains("SocketException") || status.contains("Broken pipe") ->
+            "Connection lost. Check the cable or Wi-Fi, then tap Start streaming again."
+        status.contains("Connection refused") ->
+            "The DAP isn't listening. Start the receiver first."
+        status.contains("UnknownHost") || status.contains("NoRouteToHost") ->
+            "Can't reach that IP. Check the DAP's IP on its screen."
+        status.contains("Screen capture failed") ->
+            "Screen capture permission was denied or expired. Tap Start streaming again."
+        status.contains("Mute unavailable") ->
+            "Mute isn't supported by that app on this device. Volume still works."
+        status.contains("no controller") ->
+            "No media player is active. Play something first, then try the button."
+        status.contains("sent to ") -> status
+        status.contains("Command failed") -> "Media command failed. Reconnect and retry."
+        else -> status
+    }
+}
+
 @Composable fun App(act: MainActivity) {
     var role by remember { mutableIntStateOf(0) }
     MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF8AA4FF), background = Color(0xFF0E1116),
@@ -311,7 +339,7 @@ class MainActivity : ComponentActivity() {
 @Composable fun StatusCard(title: String, status: String) = Card(Modifier.fillMaxWidth()) {
     Column(Modifier.padding(20.dp)) {
         Text(title, style = MaterialTheme.typography.labelMedium)
-        Text(status, style = MaterialTheme.typography.titleLarge)
+        Text(humanize(status), style = MaterialTheme.typography.titleLarge)
     }
 }
 
