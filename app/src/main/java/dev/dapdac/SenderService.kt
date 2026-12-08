@@ -22,11 +22,13 @@ import kotlin.concurrent.thread
 class SenderService : Service() {
     @Volatile private var running = false
     private var prevVol = -1
+    private var mutedByUs = false
     private var muteEffect: DynamicsProcessing? = null
     private var effectSession = 0
     private var cmdReader: Thread? = null
     private var cmdSocket: Socket? = null
     private var projection: MediaProjection? = null
+    @Volatile private var mutePoller: Thread? = null
 
     private val sessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -64,15 +66,52 @@ class SenderService : Service() {
             Bus.txStatus = "Mute unavailable: ${t.message ?: t.javaClass.simpleName}"
         }
 
+        // Mute priority: as long as the user's toggle is on, clamp the phone volume FIRST (synchronous,
+        // cannot fail), then try the per-session DynamicsProcessing path on top.
         if (i.getBooleanExtra("mute", true)) {
-            val am = getSystemService(AudioManager::class.java)
-            prevVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            applyVolumeMute()
             MediaControlListener.muteCurrentSession(this)
+            startMutePoller()
         }
 
         running = true; Bus.txOn = true; Bus.txStatus = "Connecting…"
         thread { reconnectLoop(mp, transport, host, usb); stopSelf() }
         return START_NOT_STICKY
+    }
+
+    /** Synchronously clamp STREAM_MUSIC low. This is the guaranteed mute layer. */
+    private fun applyVolumeMute() {
+        try {
+            val am = getSystemService(AudioManager::class.java)
+            if (!mutedByUs) {
+                prevVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                mutedByUs = true
+            }
+            // "1" (not 0) keeps AudioPlaybackCapture post-volume path above absolute silence,
+            // so the DAC still gets audio while the phone speaker is effectively inaudible.
+            val target = 1
+            if (am.getStreamVolume(AudioManager.STREAM_MUSIC) > target) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+            }
+        } catch (t: Throwable) {
+            Bus.txStatus = "Volume mute failed: ${t.javaClass.simpleName}: ${t.message ?: ""}"
+        }
+    }
+
+    /** While streaming with mute on, re-clamp if the user/another app raises STREAM_MUSIC. */
+    private fun startMutePoller() {
+        if (mutePoller != null) return
+        mutePoller = thread(name = "mute-poller") {
+            val am = getSystemService(AudioManager::class.java)
+            while (running) {
+                try {
+                    if (Bus.mute && am.getStreamVolume(AudioManager.STREAM_MUSIC) > 1) {
+                        applyVolumeMute()
+                    }
+                } catch (_: Throwable) {}
+                Thread.sleep(1000)
+            }
+        }
     }
 
     internal fun attachMuteEffect(sessionId: Int, pkg: String) {
@@ -89,7 +128,7 @@ class SenderService : Service() {
             effectSession = sessionId
             Bus.txStatus = "Muted $pkg (session $sessionId) — DAC still playing"
         } catch (t: Throwable) {
-            Bus.txStatus = "Mute unavailable for $pkg: ${t.message ?: t.javaClass.simpleName}"
+            Bus.txStatus = "Session mute unavailable for $pkg: ${t.message ?: t.javaClass.simpleName}"
             try { muteEffect?.release() } catch (_: Throwable) {}
             muteEffect = null
             effectSession = 0
@@ -98,12 +137,28 @@ class SenderService : Service() {
 
     private fun reconnectLoop(mp: MediaProjection, transport: Transport, host: String?, usb: String?) {
         var attempt = 0
+        val directFamily = transport == Transport.DIRECT || transport == Transport.HOTSPOT
         while (running) {
             try {
                 attempt++
-                if (attempt > 1) Bus.txStatus = "Reconnecting… (attempt $attempt)"
+                // Re-apply volume mute on every attempt, in case the user bumped it between tries.
+                if (mutedByUs || Bus.mute) applyVolumeMute()
+                if (attempt > 1) {
+                    Bus.txStatus = if (directFamily) "Waiting for the DAP's listener… (attempt $attempt)"
+                                    else "Reconnecting… (attempt $attempt)"
+                }
                 streamOnce(mp, transport, host, usb)
                 break
+            } catch (e: java.net.ConnectException) {
+                if (!running) break
+                // ECONNREFUSED on Direct/Hotspot is expected for the first few seconds: the P2P group
+                // is up but the DAP's ServerSocket(PORT) hasn't bound yet. Keep retrying quietly.
+                if (directFamily) {
+                    Bus.txStatus = "Waiting for the DAP's listener… (attempt $attempt)"
+                } else {
+                    Bus.txStatus = "Connection refused — is the DAP's receiver running? Retrying…"
+                }
+                Thread.sleep(1500)
             } catch (e: Exception) {
                 if (!running) break
                 Bus.txStatus = "Connection lost — retrying in 2s (attempt $attempt): ${e.javaClass.simpleName} ${e.message ?: ""}"
@@ -115,7 +170,7 @@ class SenderService : Service() {
 
     private fun streamOnce(mp: MediaProjection, transport: Transport, host: String?, usb: String?) {
         val rate = 48000
-        val chunk = rate / 100 * 4 // 10 ms of stereo 16-bit
+        val chunk = rate / 100 * 4
         val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -133,8 +188,6 @@ class SenderService : Service() {
                 outStream = UsbLink.open(this, usb ?: throw IOException("no USB device name"))
                     ?: throw IOException("could not open the USB accessory (no bulk OUT endpoint, or permission lost)")
             } else {
-                // Hotspot has no internet, so Android keeps mobile data as the default network and routes
-                // 192.168.x.x nowhere (ENETUNREACH). Open the socket on the Wi-Fi network itself instead.
                 val net = when (transport) { Transport.HOTSPOT -> networkFor(this, host); Transport.DIRECT -> networkFor(this, host, false); else -> null }
                 if (transport == Transport.HOTSPOT && net == null)
                     throw IOException("this phone isn't connected to the DAP's hotspot Wi-Fi (no route to $host)")
@@ -146,7 +199,7 @@ class SenderService : Service() {
                 inp = s.getInputStream()
             }
 
-            (outStream as? UsbOut)?.let { inp = it.input() } // USB: commands come back over the bulk IN endpoint
+            (outStream as? UsbOut)?.let { inp = it.input() }
             val o: OutputStream = outStream ?: throw IOException("no output stream")
             o.write(ByteBuffer.allocate(12).putInt(MAGIC).putInt(rate).putInt(2).array())
             Bus.txStatus = when (transport) {
@@ -180,45 +233,14 @@ class SenderService : Service() {
                 val now = System.nanoTime()
                 if (n > 0) { o.write(buf, 0, n); lastData = now }
                 else if (now - lastData > 250_000_000L && now - lastSilence >= 10_000_000L) {
-                    // truly idle (>250 ms of nothing): steady silence so the DAC never starves
                     java.util.Arrays.fill(buf, 0); o.write(buf, 0, chunk); lastSilence = now
                 } else Thread.sleep(1)
             }
         } finally {
             try { outStream?.close() } catch (_: Exception) {}
             rec.release()
-            // 2) let the next connection start a fresh command reader
             cmdReader?.interrupt(); cmdReader = null; cmdSocket = null
         }
     }
 
-    private fun handleCommand(cmd: Int) {
-        when (cmd) {
-            CMD_PLAY -> { Bus.txStatus = "Remote: play → ${MediaControlListener.play()}" }
-            CMD_PAUSE -> { Bus.txStatus = "Remote: pause → ${MediaControlListener.pause()}" }
-            CMD_NEXT -> { Bus.txStatus = "Remote: next → ${MediaControlListener.next()}" }
-            CMD_PREV -> { Bus.txStatus = "Remote: prev → ${MediaControlListener.prev()}" }
-            CMD_VOL_UP, CMD_VOL_DOWN -> {
-                val am = getSystemService(AudioManager::class.java)
-                val dir = if (cmd == CMD_VOL_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
-                Bus.txStatus = "Remote: source volume ${am.getStreamVolume(AudioManager.STREAM_MUSIC)}/${am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}"
-            }
-            else -> Bus.txStatus = "Remote: unknown($cmd)"
-        }
-    }
-
-    override fun onDestroy() {
-        running = false; Bus.txOn = false
-        try { unregisterReceiver(sessionReceiver) } catch (_: Exception) {}
-        try { muteEffect?.release() } catch (_: Throwable) {}
-        muteEffect = null
-        try { cmdSocket?.close() } catch (_: Exception) {}
-        cmdSocket = null
-        try { projection?.stop() } catch (_: Exception) {}
-        projection = null
-        cmdReader?.interrupt()
-        cmdReader = null
-        if (prevVol >= 0) getSystemService(AudioManager::class.java).setStreamVolume(AudioManager.STREAM_MUSIC, prevVol, 0)
-    }
-}
+    private fun handleCommand
