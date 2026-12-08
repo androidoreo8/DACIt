@@ -63,6 +63,7 @@ class MainActivity : ComponentActivity() {
     private var notificationGranted by mutableStateOf(false)
     private var physicalMediaSession: MediaSession? = null
     private var isPlaying = false
+    private var neverAskAgain = false
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -93,8 +94,10 @@ class MainActivity : ComponentActivity() {
         } catch (t: Throwable) {
             Bus.txStatus = "Startup permission error: ${t.message ?: t.javaClass.simpleName}"
         }
+        val prefs = getSharedPreferences("dacit", MODE_PRIVATE)
+        neverAskAgain = prefs.getBoolean("never_ask_notification", false)
         notificationGranted = try { MediaControlListener.isGranted(this) } catch (_: Throwable) { false }
-        if (!notificationGranted) showNotificationPrompt = true
+        if (!notificationGranted && !neverAskAgain) showNotificationPrompt = true
         try { initPhysicalMediaSession() } catch (_: Throwable) {}
         handle(intent)
         checkExistingAccessory()
@@ -264,6 +267,12 @@ class MainActivity : ComponentActivity() {
 
     fun isNotificationGranted(): Boolean = notificationGranted
 
+    fun setNeverAskAgain() {
+        neverAskAgain = true
+        getSharedPreferences("dacit", MODE_PRIVATE).edit()
+            .putBoolean("never_ask_notification", true).apply()
+    }
+
     fun toggleSender() {
         if (Bus.txOn) {
             Bus.txOn = false; Bus.txStatus = "Stopped"
@@ -344,6 +353,10 @@ fun humanize(status: String): String {
                 onOpenSettings = {
                     act.showNotificationPrompt = false
                     act.openNotificationSettings()
+                },
+                onNeverAskAgain = {
+                    act.setNeverAskAgain()
+                    act.showNotificationPrompt = false
                 }
             )
         }
@@ -434,6 +447,9 @@ fun humanize(status: String): String {
                 Text("Notification access needed", style = MaterialTheme.typography.titleSmall)
                 Text("Media controls and reliable mute need Notification Access. Grant it once in Settings.",
                     style = MaterialTheme.typography.bodySmall)
+                OutlinedButton({ act.openAppInfo() }, Modifier.fillMaxWidth()) {
+                    Text("Open app info (allow restricted settings)")
+                }
                 OutlinedButton({ act.openNotificationSettings() }, Modifier.fillMaxWidth()) {
                     Text("Open notification access settings")
                 }
@@ -538,7 +554,8 @@ fun QrDialog(ssid: String, pass: String, onClose: () -> Unit) {
 fun NotificationAccessDialog(
     onDismiss: () -> Unit,
     onOpenAppInfo: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onNeverAskAgain: () -> Unit
 ) {
     Dialog(onDismissRequest = onDismiss) {
         Card {
@@ -560,6 +577,7 @@ fun NotificationAccessDialog(
                     OutlinedButton(onOpenAppInfo, Modifier.weight(1f)) { Text("Open app info") }
                 }
                 Button(onOpenSettings, Modifier.fillMaxWidth()) { Text("Open notification access") }
+                TextButton(onNeverAskAgain, Modifier.fillMaxWidth()) { Text("Don't ask again") }
             }
         }
     }
