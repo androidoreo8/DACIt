@@ -11,6 +11,7 @@ import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjectionManager
 import android.media.session.MediaSession
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -231,6 +232,14 @@ class MainActivity : ComponentActivity() {
         startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
     }
 
+    fun openAppInfo() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$packageName")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
+    }
+
     fun isNotificationGranted(): Boolean = notificationGranted
 
     fun toggleSender() {
@@ -286,6 +295,10 @@ class MainActivity : ComponentActivity() {
         if (act.showNotificationPrompt) {
             NotificationAccessDialog(
                 onDismiss = { act.showNotificationPrompt = false },
+                onOpenAppInfo = {
+                    act.showNotificationPrompt = false
+                    act.openAppInfo()
+                },
                 onOpenSettings = {
                     act.showNotificationPrompt = false
                     act.openNotificationSettings()
@@ -480,20 +493,31 @@ fun QrDialog(ssid: String, pass: String, onClose: () -> Unit) {
 }
 
 @Composable
-fun NotificationAccessDialog(onDismiss: () -> Unit, onOpenSettings: () -> Unit) {
+fun NotificationAccessDialog(
+    onDismiss: () -> Unit,
+    onOpenAppInfo: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
     Dialog(onDismissRequest = onDismiss) {
         Card {
             Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Enable notification access", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "DACIt needs Notification Access to control playback (play/pause/next) and to reliably mute the source phone while streaming. " +
-                    "Android doesn't show a popup for this permission. Tap below, find DACIt in the list, and turn it on.",
+                    "DACIt needs Notification Access to control playback and reliably mute the source phone. " +
+                    "Because DACIt was sideloaded (not installed from Google Play), Android 13+ requires you to allow restricted settings first.",
                     style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    "Step 1: Tap 'Open app info' below, then tap the three-dot menu (⋮) in the top-right and choose 'Allow restricted settings'.\n" +
+                    "Step 2: Come back and tap 'Open notification access', then enable DACIt.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(onDismiss, Modifier.weight(1f)) { Text("Later") }
-                    Button(onOpenSettings, Modifier.weight(1f)) { Text("Open settings") }
+                    OutlinedButton(onOpenAppInfo, Modifier.weight(1f)) { Text("Open app info") }
                 }
+                Button(onOpenSettings, Modifier.fillMaxWidth()) { Text("Open notification access") }
             }
         }
     }
