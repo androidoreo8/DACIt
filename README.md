@@ -75,7 +75,7 @@ On first launch, DACIt shows a notification access dialog. Because the app was s
 
 ## Build
 
-CI builds a debug APK on every push and uploads `DACIt0.4.2.apk.zip` as an artifact. To build locally, run `gradle assembleDebug` from the project root. The APK lands at `app/build/outputs/apk/debug/app-debug.apk`.
+CI builds a debug APK on every push and uploads `DACIt0.4.4.apk.zip` as an artifact. To build locally, run `gradle assembleDebug` from the project root. The APK lands at `app/build/outputs/apk/debug/app-debug.apk`.
 
 ## Roadmap
 

@@ -130,7 +130,8 @@ class SenderService : Service() {
         var inp: InputStream? = null
         try {
             if (transport == Transport.USB) {
-                outStream = UsbLink.open(this, usb ?: throw IOException("usb")) ?: throw IOException("usb")
+                outStream = UsbLink.open(this, usb ?: throw IOException("no USB device name"))
+                    ?: throw IOException("could not open the USB accessory (no bulk OUT endpoint, or permission lost)")
             } else {
                 val s = Socket(host, PORT)
                 s.tcpNoDelay = true

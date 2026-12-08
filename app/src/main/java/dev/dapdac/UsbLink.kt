@@ -99,7 +99,8 @@ class UsbOut(private val c: UsbDeviceConnection, private val ep: UsbEndpoint) : 
     override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
     override fun write(b: ByteArray, off: Int, len: Int) {
         val src = if (off == 0) b else b.copyOfRange(off, off + len)
-        if (c.bulkTransfer(ep, src, len, 1000) < 0) throw IOException("USB write failed")
+        val rc = c.bulkTransfer(ep, src, len, 1000)
+        if (rc < 0) throw IOException("USB write failed (rc=$rc, len=$len, timeout 1000 ms)")
     }
     override fun close() = c.close()
 }

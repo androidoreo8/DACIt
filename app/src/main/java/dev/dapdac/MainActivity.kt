@@ -316,7 +316,7 @@ fun humanize(status: String): String {
                 status.contains("UnknownHost") || status.contains("NoRoute") -> "can't reach that IP"
                 else -> "link dropped"
             }
-            "Connection lost ($why). Retrying automatically…"
+            "Connection lost ($why): ${status.substringAfter("): ", "")}. Retrying automatically…"
         }
         status.contains("SocketException") || status.contains("Broken pipe") ->
             "Connection lost. Check the cable or Wi-Fi, then tap Start streaming again."

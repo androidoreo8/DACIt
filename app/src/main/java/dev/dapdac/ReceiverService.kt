@@ -102,16 +102,20 @@ class ReceiverService : Service() {
 
     private fun usbLoopRetry(acc: UsbAccessory) {
         var attempt = 0
+        var failed = false
         while (running && attempt < 3) {
             attempt++
-            try { usbOnce(acc); break }
+            try { usbOnce(acc); failed = false; break }
             catch (e: Exception) {
                 if (!running) break
-                Bus.rxStatus = "USB error: ${e.message ?: "unknown"} — retrying (${attempt}/3)"
+                failed = true
+                Bus.rxStatus = "USB error: ${e.javaClass.simpleName}: ${e.message ?: "no message"} — retrying ($attempt/3)"
                 Thread.sleep(500)
             }
         }
-        Bus.rxStatus = "Waiting for a sender…"
+        // keep error text on screen instead of overwriting it
+        if (failed) Bus.rxStatus += " — gave up, unplug and replug the cable"
+        else if (Bus.rxStatus.startsWith("Playing")) Bus.rxStatus = "Waiting for a sender…"
     }
 
     private fun usbOnce(acc: UsbAccessory) {
@@ -121,7 +125,7 @@ class ReceiverService : Service() {
         }
         pfd.use {
             val stream = FileInputStream(it.fileDescriptor)
-            val d = DataInputStream(stream.buffered(16384))
+            val d = DataInputStream(AccStream(stream))
             Bus.rxStatus = "USB open, waiting for header…"
             if (d.readInt() != MAGIC) {
                 Bus.rxStatus = "USB: bad magic, not our stream"
@@ -226,4 +230,32 @@ class ReceiverService : Service() {
         activeSocket = null
         super.onDestroy()
     }
+}
+
+/**
+ * Reads the USB accessory fd with our own 16 KB buffer. BufferedInputStream is unsafe here: after a short read it
+ * calls available(), which issues an ioctl the accessory driver rejects (EINVAL) and kills the stream.
+ */
+class AccStream(private val fis: java.io.FileInputStream) : java.io.InputStream() {
+    private val buf = ByteArray(16384) // multiple of the USB max packet size, as the accessory driver expects
+    private var pos = 0
+    private var end = 0
+    private fun fill(): Boolean {
+        val n = fis.read(buf, 0, buf.size)
+        if (n <= 0) return false
+        pos = 0; end = n; return true
+    }
+    override fun read(): Int {
+        if (pos >= end && !fill()) return -1
+        return buf[pos++].toInt() and 0xFF
+    }
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (len == 0) return 0
+        if (pos >= end && !fill()) return -1
+        val n = minOf(len, end - pos)
+        System.arraycopy(buf, pos, b, off, n); pos += n
+        return n
+    }
+    override fun available() = end - pos
+    override fun close() = fis.close()
 }
