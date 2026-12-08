@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
@@ -51,6 +52,7 @@ class MainActivity : ComponentActivity() {
                 })
                 .putExtra("usb", if (Bus.transport == Transport.USB) Bus.usbName else null)
                 .putExtra("mute", Bus.mute)
+                .putExtra("rate", Bus.sampleRate)
                 .putExtra("code", r.resultCode)
                 .putExtra("data", r.data)
             startForegroundService(intent)
@@ -67,33 +69,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
-        try {
-            if (!isRequestingPermission) {
-                val wanted = mutableListOf<String>()
-                wanted.add(Manifest.permission.RECORD_AUDIO)
-                if (Build.VERSION.SDK_INT >= 33) {
-                    wanted.add(Manifest.permission.POST_NOTIFICATIONS)
-                    wanted.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-                }
-                if (Build.VERSION.SDK_INT <= 32) {
-                    wanted.add(Manifest.permission.ACCESS_FINE_LOCATION)
-                }
-                val missing = wanted.filter {
-                    checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
-                }
-                if (missing.isNotEmpty()) {
-                    isRequestingPermission = true
-                    try {
-                        requestPermissions(missing.toTypedArray(), 1)
-                    } catch (t: Throwable) {
-                        isRequestingPermission = false
-                        Bus.txStatus = "Permission request failed: ${t.message ?: t.javaClass.simpleName}"
-                    }
-                }
-            }
-        } catch (t: Throwable) {
-            Bus.txStatus = "Startup permission error: ${t.message ?: t.javaClass.simpleName}"
-        }
+        requestMissingPermissions()
         val prefs = getSharedPreferences("dacit", MODE_PRIVATE)
         neverAskAgain = prefs.getBoolean("never_ask_notification", false)
         notificationGranted = try { MediaControlListener.isGranted(this) } catch (_: Throwable) { false }
@@ -118,9 +94,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun requestMissingPermissions() {
+        if (isRequestingPermission) return
+        val wanted = mutableListOf<String>()
+        wanted.add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33) {
+            wanted.add(Manifest.permission.POST_NOTIFICATIONS)
+            wanted.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        }
+        if (Build.VERSION.SDK_INT <= 32) wanted.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        val missing = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) return
+        isRequestingPermission = true
+        try { requestPermissions(missing.toTypedArray(), 1) }
+        catch (t: Throwable) {
+            isRequestingPermission = false
+            Bus.txStatus = "Permission request failed: ${t.message ?: t.javaClass.simpleName}"
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         notificationGranted = try { MediaControlListener.isGranted(this) } catch (_: Throwable) { false }
+        // If the user denied once, offer the dialog again next resume instead of silently doing nothing.
+        if (!notificationGranted && !neverAskAgain) showNotificationPrompt = true
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
@@ -144,6 +141,29 @@ class MainActivity : ComponentActivity() {
         physicalMediaSession?.release()
         physicalMediaSession = null
         super.onDestroy()
+    }
+
+    // ---- Button remap: intercept volume keys + media button while streaming ----
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (Bus.remapButtons && Bus.txOn && event.action == KeyEvent.ACTION_DOWN) {
+            val cmd = when (event.keyCode) {
+                KeyEvent.KEYCODE_VOLUME_UP -> CMD_VOL_UP
+                KeyEvent.KEYCODE_VOLUME_DOWN -> CMD_VOL_DOWN
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> {
+                    if (isPlaying) { isPlaying = false; CMD_PAUSE } else { isPlaying = true; CMD_PLAY }
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY -> { isPlaying = true; CMD_PLAY }
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> { isPlaying = false; CMD_PAUSE }
+                KeyEvent.KEYCODE_MEDIA_NEXT -> CMD_NEXT
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> CMD_PREV
+                else -> -1
+            }
+            if (cmd != -1) {
+                sendMediaCommand(cmd)
+                return true // consumed: do not change local volume or media state
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun handle(i: Intent?) {
@@ -234,7 +254,7 @@ class MainActivity : ComponentActivity() {
     }
 
     fun startDirectListen() {
-        if (!Bus.rxOn) { Bus.rxOn = true; startForegroundService(Intent(this, ReceiverService::class.java)) } // Direct needs the TCP listener too
+        if (!Bus.rxOn) { Bus.rxOn = true; startForegroundService(Intent(this, ReceiverService::class.java)) }
         WifiDirectHelper.listen(this)
     }
     fun stopDirectListen() = WifiDirectHelper.stopListen()
@@ -321,6 +341,8 @@ fun humanize(status: String): String {
             }
             "Connection lost ($why): ${status.substringAfter("): ", "")}. Retrying automatically…"
         }
+        status.startsWith("Giving up") -> "Gave up reconnecting. Tap Start streaming again."
+        status.startsWith("Waiting for the DAP's listener") -> status
         status.contains("SocketException") || status.contains("Broken pipe") ->
             "Connection lost. Check the cable or Wi-Fi, then tap Start streaming again."
         status.contains("Connection refused") ->
@@ -329,8 +351,8 @@ fun humanize(status: String): String {
             "Can't reach that IP. Check the DAP's IP on its screen."
         status.contains("Screen capture failed") ->
             "Screen capture permission was denied or expired. Tap Start streaming again."
-        status.contains("Mute unavailable") ->
-            "Mute isn't supported by that app on this device. Volume still works."
+        status.contains("Mute unavailable") || status.contains("Session mute unavailable") ->
+            "App-level mute isn't supported on this device. The phone volume is still lowered."
         status.contains("no controller") ->
             "No media player is active. Play something first, then try the button."
         status.contains("sent to ") -> status
@@ -399,17 +421,11 @@ fun humanize(status: String): String {
     Text(
         "USB cable: plug into the source phone and start streaming there.\n" +
         "Network: USB tethering or same Wi-Fi, then Start receiver.\n" +
-        "Wi-Fi Direct: tap Listen (Direct), then connect from the sender.\n" +
         "Hotspot: tap Start hotspot (this also starts the receiver).\n\n" +
         if (acc) "USB cable mode: supported." else "USB cable mode: not reported by this device.",
         style = MaterialTheme.typography.bodyMedium
     )
     ToggleButton(Bus.rxOn, "Receiver ON — tap to stop", "Start receiver") { act.toggleReceiver() }
-    val directListening = Bus.directOn
-    ToggleButton(directListening, "Direct listening — tap to stop", "Listen (Direct)") {
-        if (directListening) { act.stopDirectListen(); Bus.rxStatus = "Wi-Fi Direct: stopped" }
-        else act.startDirectListen()
-    }
     ToggleButton(Bus.hotspotIp.isNotBlank(),
         "Hotspot ON — tap to stop (stops receiver too)",
         "Start hotspot (starts receiver + hotspot)") { act.toggleHotspot() }
@@ -470,7 +486,6 @@ fun humanize(status: String): String {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         TransportChip("USB", Bus.transport == Transport.USB) { Bus.transport = Transport.USB }
         TransportChip("Network", Bus.transport == Transport.NETWORK) { Bus.transport = Transport.NETWORK }
-        TransportChip("Direct", Bus.transport == Transport.DIRECT) { Bus.transport = Transport.DIRECT }
         TransportChip("Hotspot", Bus.transport == Transport.HOTSPOT) { Bus.transport = Transport.HOTSPOT }
     }
     Card(Modifier.fillMaxWidth()) {
@@ -496,10 +511,8 @@ fun humanize(status: String): String {
                     OutlinedButton({ act.scan() }) { Text("Scan for receivers") }
                 }
                 Transport.DIRECT -> {
-                    Text("Tap Start streaming. The sender will discover and join the DAP's Wi-Fi Direct group. Accept the invitation prompt on the DAP when it appears.",
+                    Text("Wi-Fi Direct is hidden on this build. Use Hotspot or USB.",
                         style = MaterialTheme.typography.bodySmall)
-                    if (Bus.directHost.isNotBlank())
-                        Text("Connected: ${Bus.directHost}", style = MaterialTheme.typography.bodyMedium)
                 }
                 Transport.HOTSPOT -> {
                     Text("On the DAP, tap Start hotspot. Point this phone's camera at the QR on the DAP to join, then type the IP below.",
@@ -510,6 +523,21 @@ fun humanize(status: String): String {
             }
         }
     }
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Audio quality", style = MaterialTheme.typography.titleMedium)
+            Text("Lower = less bandwidth on weak Wi-Fi. Takes effect on the next Start.",
+                style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(Bus.sampleRate == 48000, { Bus.sampleRate = 48000 }, label = { Text("High · 48k") })
+                FilterChip(Bus.sampleRate == 32000, { Bus.sampleRate = 32000 }, label = { Text("Med · 32k") })
+                FilterChip(Bus.sampleRate == 24000, { Bus.sampleRate = 24000 }, label = { Text("Low · 24k") })
+                FilterChip(Bus.sampleRate == 16000, { Bus.sampleRate = 16000 }, label = { Text("V.low · 16k") })
+            }
+        }
+    }
+
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Mute phone speaker", style = MaterialTheme.typography.titleMedium)
@@ -517,10 +545,18 @@ fun humanize(status: String): String {
         }
         Switch(Bus.mute, { Bus.mute = it })
     }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Remap volume/media buttons", style = MaterialTheme.typography.titleMedium)
+            Text("While streaming, your phone's volume and media keys act on the DAP instead of locally",
+                style = MaterialTheme.typography.bodySmall)
+        }
+        Switch(Bus.remapButtons, { Bus.remapButtons = it })
+    }
     val canStart = when (Bus.transport) {
         Transport.USB -> Bus.usbSel.isNotBlank()
         Transport.NETWORK -> Bus.target.isNotBlank()
-        Transport.DIRECT -> true
+        Transport.DIRECT -> false
         Transport.HOTSPOT -> Bus.hotspotHost.isNotBlank()
     }
     ToggleButton(Bus.txOn, "Streaming — tap to stop", "Start streaming", canStart) { act.toggleSender() }
