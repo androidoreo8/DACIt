@@ -37,6 +37,11 @@ object Bus {
     var customSsid by mutableStateOf("")
     var customPass by mutableStateOf("")
 
+    /** Sender capture rate. The receiver reads it from the stream header, so no receiver-side change. */
+    var sampleRate by mutableStateOf(48000)
+    /** When on, the sender's volume keys and media button are forwarded as remote CMD_* instead of acting locally. */
+    var remapButtons by mutableStateOf(false)
+
     var transport by mutableStateOf(Transport.USB)
     var usb: Boolean
         get() = transport == Transport.USB
