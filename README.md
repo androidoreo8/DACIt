@@ -67,4 +67,4 @@ CI builds a debug APK on every push and uploads `DACIt<version>.apk.zip` as an a
 - [x] Local-only hotspot + Wi-Fi QR
 - [x] Toggle buttons with visible state
 - [x] Underrun counter in receiver status
-- [ ] Media controls to Sender
+- [x] Media controls to Sender
