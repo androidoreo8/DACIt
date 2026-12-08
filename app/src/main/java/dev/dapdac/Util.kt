@@ -12,6 +12,8 @@ const val CMD_PLAY = 0x01
 const val CMD_PAUSE = 0x02
 const val CMD_NEXT = 0x03
 const val CMD_PREV = 0x04
+const val CMD_VOL_UP = 0x05
+const val CMD_VOL_DOWN = 0x06
 
 enum class Transport { USB, NETWORK, DIRECT, HOTSPOT }
 
@@ -43,11 +45,7 @@ object Bus {
 fun Service.goForeground(type: Int, text: String) {
     getSystemService(NotificationManager::class.java)
         .createNotificationChannel(NotificationChannel("dac", "DACIt", NotificationManager.IMPORTANCE_LOW))
-    val n = Notification.Builder(this, "dac")
-        .setContentTitle("DACIt")
-        .setContentText(text)
-        .setSmallIcon(android.R.drawable.ic_media_play)
-        .setOngoing(true)  // persistent, non-dismissible
-        .build()
+    val n = Notification.Builder(this, "dac").setContentTitle("DACIt").setContentText(text)
+        .setSmallIcon(android.R.drawable.ic_media_play).build()
     startForeground(1, n, type)
 }
