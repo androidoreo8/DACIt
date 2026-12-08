@@ -12,6 +12,8 @@ const val CMD_PLAY = 0x01
 const val CMD_PAUSE = 0x02
 const val CMD_NEXT = 0x03
 const val CMD_PREV = 0x04
+const val CMD_VOL_UP = 0x05
+const val CMD_VOL_DOWN = 0x06
 
 enum class Transport { USB, NETWORK, DIRECT, HOTSPOT }
 
@@ -28,13 +30,9 @@ object Bus {
     val found = mutableStateListOf<Pair<String, String>>()
     var directHost by mutableStateOf("")
     var hotspotHost by mutableStateOf("")
-
-    // Hotspot credentials (filled by HotspotHelper)
     var hotspotSsid by mutableStateOf("")
     var hotspotPass by mutableStateOf("")
     var hotspotIp by mutableStateOf("")
-
-    // Optional custom SSID/password for Android 13+ only
     var customSsid by mutableStateOf("")
     var customPass by mutableStateOf("")
 

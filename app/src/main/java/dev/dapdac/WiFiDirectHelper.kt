@@ -14,12 +14,8 @@ object WifiDirectHelper {
     private var manager: WifiP2pManager? = null
     private var channel: WifiP2pManager.Channel? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-
-    // Track the discovery receiver so we can unregister it
     private var discoveryReceiver: BroadcastReceiver? = null
     private var discoveryContext: Context? = null
-
-    // Track the group-formation receiver (used by connect())
     private var groupReceiver: BroadcastReceiver? = null
     private var groupContext: Context? = null
 
@@ -36,7 +32,6 @@ object WifiDirectHelper {
         val m = manager ?: run { Bus.rxStatus = "Wi-Fi Direct not supported"; return }
         val c = channel ?: return
 
-        // Tear down any prior listener to avoid duplicates
         stopListenInternal(ctx)
 
         m.discoverPeers(c, object : WifiP2pManager.ActionListener {
@@ -61,7 +56,6 @@ object WifiDirectHelper {
         ctx.registerReceiver(receiver, IntentFilter(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION))
     }
 
-    /** Cleanly stop listening: cancel any pending connect/discovery and unregister the receiver. */
     @SuppressLint("MissingPermission")
     fun stopListen() {
         stopListenInternal(null)
@@ -85,7 +79,6 @@ object WifiDirectHelper {
         discoveryContext = null
     }
 
-    /** Sender side: connect to the first peer (assumed to be the DAP). */
     @SuppressLint("MissingPermission")
     fun connect(ctx: Context, onConnected: (String) -> Unit) {
         init(ctx)
@@ -139,11 +132,6 @@ object WifiDirectHelper {
         ctx.registerReceiver(receiver, IntentFilter(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION))
     }
 
-    /**
-     * Android 15 refuses to route traffic over a "no internet" network unless
-     * we explicitly request it via WifiNetworkSpecifier. We bind to the P2P network
-     * by its SSID pattern (P2P SSIDs start with "DIRECT-").
-     */
     private fun forceNetworkUse(ctx: Context, groupOwner: java.net.InetAddress) {
         try {
             val specifier = WifiNetworkSpecifier.Builder()
