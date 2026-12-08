@@ -35,10 +35,17 @@ object WifiDirectHelper {
         stopListenInternal(ctx)
         Bus.directOn = true
 
-        m.discoverPeers(c, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() { Bus.rxStatus = "Wi-Fi Direct: discovering…" }
-            override fun onFailure(reason: Int) { Bus.rxStatus = "Wi-Fi Direct discovery failed: $reason" }
-        })
+        // The receiver's TCP ServerSocket must be bound before a peer can connect to 192.168.49.1:7345.
+        // MainActivity.startDirectListen() already started ReceiverService, but the bind happens on a
+        // worker thread. Give it a beat, then discover.
+        Bus.rxStatus = "Wi-Fi Direct: preparing listener…"
+        thread {
+            Thread.sleep(400)
+            m.discoverPeers(c, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() { Bus.rxStatus = "Wi-Fi Direct: discovering…" }
+                override fun onFailure(reason: Int) { Bus.rxStatus = "Wi-Fi Direct discovery failed: $reason" }
+            })
+        }
 
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
@@ -133,32 +140,6 @@ object WifiDirectHelper {
                 }
             }
             if (!done.get()) Bus.txStatus = "Wi-Fi Direct: timed out. Did the DAP show an invitation prompt?"
-        }
-    }
-
-    private fun forceNetworkUse(ctx: Context, groupOwner: java.net.InetAddress) {
-        try {
-            val specifier = WifiNetworkSpecifier.Builder()
-                .setSsidPattern(android.os.PatternMatcher("DIRECT-", android.os.PatternMatcher.PATTERN_PREFIX))
-                .build()
-            val request = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .setNetworkSpecifier(specifier)
-                .build()
-            val cm = ctx.getSystemService(ConnectivityManager::class.java)
-            val callback = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: android.net.Network) {
-                    Bus.txStatus = "Wi-Fi Direct: network bound"
-                }
-                override fun onUnavailable() {
-                    Bus.txStatus = "Wi-Fi Direct: network bind failed"
-                }
-            }
-            networkCallback = callback
-            cm.requestNetwork(request, callback, 10_000)
-        } catch (e: Exception) {
-            Bus.txStatus = "Wi-Fi Direct: bind skipped (${e.message})"
         }
     }
 }
