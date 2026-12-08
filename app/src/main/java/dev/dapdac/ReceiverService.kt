@@ -75,7 +75,26 @@ class ReceiverService : Service() {
     }
 
     private fun loop() {
-        server = ServerSocket(PORT)
+        // Bind with retry. A Direct toggle can leave the previous instance's socket in TIME_WAIT
+        // for a moment; the sender reaches us in under a second, so we must win the race.
+        var bound: ServerSocket? = null
+        var tries = 0
+        while (running && bound == null && tries < 20) {
+            tries++
+            try {
+                bound = ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(PORT)) }
+            } catch (e: Exception) {
+                if (!running) break
+                Bus.rxStatus = "Binding :$PORT… (attempt $tries)"
+                Thread.sleep(150)
+            }
+        }
+        if (bound == null) {
+            Bus.rxStatus = "Could not bind :$PORT — is another receiver running?"
+            running = false
+            return
+        }
+        server = bound
         while (running) {
             Bus.rxStatus = "Waiting for a sender…"
             try {
@@ -113,7 +132,6 @@ class ReceiverService : Service() {
                 Thread.sleep(500)
             }
         }
-        // keep error text on screen instead of overwriting it
         if (failed) Bus.rxStatus += " — gave up, unplug and replug the cable"
         else if (Bus.rxStatus.startsWith("Playing")) Bus.rxStatus = "Waiting for a sender…"
     }
@@ -131,7 +149,7 @@ class ReceiverService : Service() {
                 Bus.rxStatus = "USB: bad magic, not our stream"
                 return
             }
-            commandOut = java.io.FileOutputStream(it.fileDescriptor) // media commands go back to the phone over the cable
+            commandOut = java.io.FileOutputStream(it.fileDescriptor)
             Bus.rxStatus = "Playing over USB cable"
             try { play(d, d.readInt(), d.readInt()) } finally { commandOut = null }
         }
@@ -142,7 +160,7 @@ class ReceiverService : Service() {
     private fun play(d: DataInputStream, rate: Int, ch: Int) {
         val mask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val frame = 2 * ch
-        val burst = rate / 100 // 10 ms in frames
+        val burst = rate / 100
         val chunk = burst * frame
         val min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
 
@@ -168,7 +186,7 @@ class ReceiverService : Service() {
         var lastUnder = 0
         var goodStreak = 0
         var drops = 0
-        var shrinkAfter = 500 // chunks (~5 s) of clean playback before trying a smaller buffer; backs off after each underrun
+        var shrinkAfter = 500
         try {
             t.write(ByteArray(chunk * 2), 0, chunk * 2)
             t.play()
@@ -179,10 +197,9 @@ class ReceiverService : Service() {
                     if (n < 0) return
                     got += n
                 }
-                while (avail(d) > chunk * 20) { d.skipBytes(chunk); drops++ } // stalled link: drop >200 ms backlog instead of lagging
+                while (avail(d) > chunk * 20) { d.skipBytes(chunk); drops++ }
                 t.write(buf, 0, chunk)
 
-                // Drain any queued media commands
                 val co = commandOut
                 if (co != null) {
                     while (true) {
@@ -232,12 +249,8 @@ class ReceiverService : Service() {
     }
 }
 
-/**
- * Reads the USB accessory fd with our own 16 KB buffer. BufferedInputStream is unsafe here: after a short read it
- * calls available(), which issues an ioctl the accessory driver rejects (EINVAL) and kills the stream.
- */
 class AccStream(private val fis: java.io.FileInputStream) : java.io.InputStream() {
-    private val buf = ByteArray(16384) // multiple of the USB max packet size, as the accessory driver expects
+    private val buf = ByteArray(16384)
     private var pos = 0
     private var end = 0
     private fun fill(): Boolean {
