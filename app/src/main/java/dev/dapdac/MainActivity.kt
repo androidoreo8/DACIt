@@ -214,14 +214,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    fun scan() = Discovery.scan(this) { n, ip ->
-        runOnUiThread {
-            if (Bus.found.none { it.second == ip }) Bus.found.add(n to ip)
-            if (Bus.target.isBlank()) Bus.target = ip
+    /** Auto-scan with 30 s cooldown, or force=true for manual button. */
+    fun scan(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - Bus.lastScanMs < 30_000) return
+        Bus.lastScanMs = now
+        Discovery.scan(this) { n, ip ->
+            runOnUiThread {
+                if (Bus.found.none { it.second == ip }) Bus.found.add(n to ip)
+                if (Bus.target.isBlank()) Bus.target = ip
+            }
         }
     }
 
-    fun refreshUsb() {
+    fun refreshUsb(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - Bus.lastScanMs < 30_000) return
+        Bus.lastScanMs = now
         try {
             val l = getSystemService(UsbManager::class.java).deviceList.values.map {
                 val name = try { it.productName } catch (e: SecurityException) { null }
@@ -290,7 +299,7 @@ class MainActivity : ComponentActivity() {
 
     fun toggleSender() {
         if (Bus.txOn) {
-            Bus.txOn = false; Bus.txStatus = "Stopped"
+            Bus.txOn = false; Bus.txPaused = false; Bus.txStatus = "Stopped"
             Bus.senderCommandSink = null
             Bus.senderInfo = ""
             stopService(Intent(this, SenderService::class.java))
@@ -416,7 +425,7 @@ fun humanize(status: String): String {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp)) {
             Text(
-                "Note: while the sender's \"Mute phone speaker\" toggle is on, the source phone's volume is hard-locked near-zero. " +
+                "Note: while the sender's \"Mute phone speaker\" toggle is on, the source phone's volume is hard-locked to zero. " +
                 "Commands to change it are ignored until the toggle is off.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -475,7 +484,10 @@ fun humanize(status: String): String {
 }
 
 @Composable fun SenderScreen(act: MainActivity) {
-    LaunchedEffect(Unit) { act.scan(); act.refreshUsb() }
+    LaunchedEffect(Unit) {
+        act.scan(force = false)
+        act.refreshUsb(force = false)
+    }
     StatusCard("Sender status", Bus.txStatus)
     AudioInfoCard("Capture telemetry", Bus.senderInfo)
 
@@ -504,7 +516,7 @@ fun humanize(status: String): String {
                     if (Bus.usbDevs.isEmpty()) Text("No USB device detected. Plug the DAP in, then refresh.",
                         style = MaterialTheme.typography.bodySmall)
                     Bus.usbDevs.forEach { (id, label) -> FilterChip(Bus.usbSel == id, { Bus.usbSel = id }, label = { Text(label) }) }
-                    OutlinedButton({ act.refreshUsb() }) { Text("Refresh devices") }
+                    OutlinedButton({ act.refreshUsb(force = true) }) { Text("Refresh devices") }
                 }
                 Transport.NETWORK -> {
                     if (Bus.found.isEmpty()) Text("No receivers found yet. Start the receiver on the DAP, then scan.",
@@ -512,7 +524,7 @@ fun humanize(status: String): String {
                     Bus.found.forEach { (n, ip) -> FilterChip(Bus.target == ip, { Bus.target = ip }, label = { Text("$n · $ip") }) }
                     OutlinedTextField(Bus.target, { Bus.target = it }, singleLine = true,
                         modifier = Modifier.fillMaxWidth(), label = { Text("Receiver address") })
-                    OutlinedButton({ act.scan() }) { Text("Scan for receivers") }
+                    OutlinedButton({ act.scan(force = true) }) { Text("Scan for receivers") }
                 }
                 Transport.DIRECT -> Text("Wi-Fi Direct is hidden on this build. Use Hotspot or USB.",
                     style = MaterialTheme.typography.bodySmall)
@@ -550,7 +562,7 @@ fun humanize(status: String): String {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Mute phone speaker", style = MaterialTheme.typography.titleMedium)
-            Text("Hard-locks the source volume near-zero", style = MaterialTheme.typography.bodySmall)
+            Text("Hard-locks the source volume to zero while streaming", style = MaterialTheme.typography.bodySmall)
         }
         Switch(Bus.mute, { Bus.mute = it })
     }
