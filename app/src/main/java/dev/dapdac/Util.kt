@@ -7,6 +7,10 @@ const val PORT = 7345
 const val DISCO_PORT = 7346
 const val MAGIC = 0x44414331
 
+/** Magic prefix on a 10 ms chunk that carries a control byte instead of audio. USB forward channel only. */
+const val CMD_MAGIC = 0x44414343
+const val CMD_PROTO_VERSION = 1
+
 const val CMD_PLAY = 0x01
 const val CMD_PAUSE = 0x02
 const val CMD_NEXT = 0x03
@@ -42,10 +46,9 @@ object Bus {
     var rxRemap by mutableStateOf(RemapMode.Off)
     var lowLatency by mutableStateOf(false)
 
-    /** Live audio info from the receiver's play() loop. Empty when not playing. */
     var audioInfo by mutableStateOf("")
+    var senderInfo by mutableStateOf("")
 
-    /** Bridge so MainActivity (sender side) can push a command through SenderService's open stream. */
     @Volatile var senderCommandSink: ((Int) -> Unit)? = null
 
     var transport by mutableStateOf(Transport.USB)
