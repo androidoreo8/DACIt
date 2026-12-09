@@ -180,8 +180,12 @@ class ReceiverService : Service() {
         t.setBufferSizeInFrames(targetFrames)
 
         fun latencyMs(): Int = (t.bufferSizeInFrames.toLong() * 1000 / rate).toInt()
+        fun info(drops: Int, underruns: Int): String =
+            "${rate / 1000}.${(rate % 1000) / 100} kHz · $ch ch · 16-bit · buffer ${latencyMs()} ms" +
+            " · underruns $underruns · drops $drops" + if (lowLatency) " · low-latency" else ""
 
         Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms" + if (lowLatency) " · low-latency" else ""
+        Bus.audioInfo = info(0, 0)
 
         val buf = ByteArray(chunk)
         var lastUnder = 0
@@ -225,7 +229,7 @@ class ReceiverService : Service() {
                     val u = t.underrunCount
                     if (u != lastUnder) {
                         lastUnder = u
-                        Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms · low-latency · underruns $u · drops $drops"
+                        Bus.audioInfo = info(drops, u)
                     }
                 } else {
                     val u = t.underrunCount
@@ -236,25 +240,28 @@ class ReceiverService : Service() {
                         val current = t.bufferSizeInFrames
                         val grown = minOf(current + burst * 2, t.bufferCapacityInFrames)
                         if (grown > current) t.setBufferSizeInFrames(grown)
-                        Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms · underruns $lastUnder · drops $drops (grew)"
+                        Bus.audioInfo = info(drops, u) + " (grew)"
                     } else if (++goodStreak > shrinkAfter) {
                         goodStreak = 0
                         val current = t.bufferSizeInFrames
                         val smaller = maxOf(current - burst, minFrames)
                         if (smaller < current) {
                             t.setBufferSizeInFrames(smaller)
-                            Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms · underruns $lastUnder · drops $drops"
+                            Bus.audioInfo = info(drops, lastUnder)
                         }
                     }
                 }
             }
         } catch (e: java.io.EOFException) {
-        } finally { t.stop(); t.release() }
+        } finally {
+            Bus.audioInfo = ""
+            t.stop(); t.release()
+        }
     }
 
     override fun onDestroy() {
         instance = null
-        running = false; Bus.rxOn = false; Bus.rxStatus = "Stopped"
+        running = false; Bus.rxOn = false; Bus.rxStatus = "Stopped"; Bus.audioInfo = ""
         server?.close(); disco?.close(); commandOut = null
         try { activeSocket?.close() } catch (_: Exception) {}
         activeSocket = null
