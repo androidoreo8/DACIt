@@ -21,6 +21,7 @@ import kotlin.concurrent.thread
 
 class SenderService : Service() {
     @Volatile private var running = false
+    @Volatile private var destroying = false
     private var prevVol = -1
     private var mutedByUs = false
     private var muteEffect: DynamicsProcessing? = null
@@ -31,6 +32,7 @@ class SenderService : Service() {
     @Volatile private var mutePoller: Thread? = null
     @Volatile private var activeTransport: Transport = Transport.USB
     @Volatile private var attempts = 0
+    @Volatile private var lastMuteState = false
 
     private val sessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -71,13 +73,14 @@ class SenderService : Service() {
                     IntentFilter(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION), ContextCompat.RECEIVER_EXPORTED)
             } catch (t: Throwable) { logCrash(this, t) }
 
+            lastMuteState = Bus.mute
             if (i.getBooleanExtra("mute", true)) {
                 applyVolumeMute()
                 try { MediaControlListener.muteCurrentSession(this) } catch (t: Throwable) { logCrash(this, t) }
-                startMutePoller()
             }
+            startMutePoller()
 
-            Bus.senderCommandSink = { cmd -> writeCommand(cmd) }
+            Bus.senderCommandSink = { cmd -> thread(name = "cmd-send") { writeCommand(cmd) } }
 
             running = true; Bus.txOn = true; Bus.txStatus = "Connecting…"
             attempts = 0
@@ -98,7 +101,6 @@ class SenderService : Service() {
                 Bus.txStatus = "Sender-side remap is not available over USB (no reverse channel). Receiver-side remap still works."
                 return
             }
-            // Retry briefly in case the stream is still connecting.
             var waited = 0
             while ((cmdSocket == null || cmdSocket!!.isClosed) && waited < 5000 && running) {
                 Thread.sleep(100); waited += 100
@@ -124,8 +126,8 @@ class SenderService : Service() {
                 prevVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
                 mutedByUs = true
             }
-            if (am.getStreamVolume(AudioManager.STREAM_MUSIC) > 1) {
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, 1, 0)
+            if (am.getStreamVolume(AudioManager.STREAM_MUSIC) > 0) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
             }
         } catch (t: Throwable) { logCrash(this, t) }
     }
@@ -137,8 +139,13 @@ class SenderService : Service() {
                 try {
                     if (Bus.mute) {
                         val am = getSystemService(AudioManager::class.java)
-                        if (am.getStreamVolume(AudioManager.STREAM_MUSIC) > 1) applyVolumeMute()
+                        if (am.getStreamVolume(AudioManager.STREAM_MUSIC) > 0) applyVolumeMute()
                     }
+                    // Re-apply DynamicsProcessing whenever the user flips mute on.
+                    if (Bus.mute && !lastMuteState) {
+                        try { MediaControlListener.muteCurrentSession(this@SenderService) } catch (_: Throwable) {}
+                    }
+                    lastMuteState = Bus.mute
                 } catch (_: Throwable) {}
                 Thread.sleep(100)
             }
@@ -168,7 +175,7 @@ class SenderService : Service() {
         var attempt = 0
         val directFamily = transport == Transport.DIRECT || transport == Transport.HOTSPOT
         val maxAttempts = 30
-        while (running) {
+        while (running && !destroying) {
             try {
                 attempt++
                 attempts = attempt
@@ -181,19 +188,19 @@ class SenderService : Service() {
                 streamOnce(mp, transport, host, usb, rate)
                 break
             } catch (e: java.net.ConnectException) {
-                if (!running) break
+                if (!running || destroying) break
                 if (attempt >= maxAttempts) { Bus.txStatus = "Giving up after $maxAttempts attempts. Tap Start streaming again."; break }
                 Bus.txStatus = if (directFamily) "Waiting for the DAP's listener… (attempt $attempt/$maxAttempts)"
                                 else "Connection refused — is the DAP's receiver running? (attempt $attempt/$maxAttempts)"
                 Thread.sleep(1500)
             } catch (t: Throwable) {
-                if (!running) break
+                if (!running || destroying) break
                 if (attempt >= maxAttempts) { Bus.txStatus = "Giving up after $maxAttempts attempts. Tap Start streaming again."; break }
                 Bus.txStatus = "Connection lost — retrying (attempt $attempt/$maxAttempts): ${t.javaClass.simpleName}"
                 Thread.sleep(2000)
             }
         }
-        if (!Bus.txStatus.startsWith("Giving up")) Bus.txStatus = "Stopped"
+        if (!Bus.txStatus.startsWith("Giving up") && !destroying) Bus.txStatus = "Stopped"
     }
 
     private fun streamOnce(mp: MediaProjection, transport: Transport, host: String?, usb: String?, rate: Int) {
@@ -247,10 +254,16 @@ class SenderService : Service() {
                 inp?.let { input ->
                     cmdReader = thread(name = "cmd-reader") {
                         val cmdBuf = ByteArray(1)
-                        while (running) {
+                        while (running && !destroying) {
                             try {
                                 val n = input.read(cmdBuf)
-                                if (n < 0) break
+                                if (n < 0) {
+                                    // EOF: DAP closed the socket → treat as "DAP stopped."
+                                    Bus.txStatus = "DAP stopped. Stopping."
+                                    running = false
+                                    stopSelf()
+                                    break
+                                }
                                 if (n == 1) {
                                     val c = cmdBuf[0].toInt() and 0xFF
                                     if (c == CMD_SHUTDOWN) {
@@ -261,7 +274,13 @@ class SenderService : Service() {
                                     }
                                     handleCommand(c)
                                 }
-                            } catch (_: IOException) { break } catch (t: Throwable) { logCrash(this@SenderService, t); break }
+                            } catch (_: IOException) {
+                                // IOException on read → socket is gone → DAP stopped.
+                                Bus.txStatus = "DAP stopped. Stopping."
+                                running = false
+                                stopSelf()
+                                break
+                            } catch (t: Throwable) { logCrash(this@SenderService, t); break }
                         }
                     }
                 }
@@ -272,7 +291,7 @@ class SenderService : Service() {
             var lastData = System.nanoTime()
             var lastSilence = 0L
             var lastInfo = 0L
-            while (running) {
+            while (running && !destroying) {
                 val n = try { rec.read(buf, 0, chunk, AudioRecord.READ_NON_BLOCKING) } catch (_: Throwable) { -1 }
                 if (n < 0) throw IOException("AudioRecord read failed")
                 val now = System.nanoTime()
@@ -309,7 +328,7 @@ class SenderService : Service() {
                 CMD_PREV -> Bus.txStatus = "Remote: prev → ${runCatching { MediaControlListener.prev() }.getOrDefault("error")}"
                 CMD_VOL_UP, CMD_VOL_DOWN -> {
                     if (Bus.mute) {
-                        Bus.txStatus = "Remote volume ignored (mute on; source held at 1)"
+                        Bus.txStatus = "Remote volume ignored (mute on; source silent)"
                     } else {
                         val am = getSystemService(AudioManager::class.java)
                         val dir = if (cmd == CMD_VOL_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
@@ -323,34 +342,31 @@ class SenderService : Service() {
     }
 
     override fun onDestroy() {
+        if (destroying) { try { super.onDestroy() } catch (_: Throwable) {}; return }
+        destroying = true
+        running = false
+        Bus.txOn = false
+        Bus.senderInfo = ""
+        Bus.senderCommandSink = null
         try {
-            running = false
-            Bus.txOn = false
-            Bus.senderInfo = ""
-            Bus.senderCommandSink = null
-            // Tell the DAP we're shutting down so it stops playing and stops the receiver.
-            try {
-                val s = cmdSocket
-                if (s != null && !s.isClosed) {
-                    val o = s.getOutputStream()
-                    o.write(CMD_SHUTDOWN); o.flush()
-                }
-            } catch (_: Throwable) {}
-            try { mutePoller?.interrupt() } catch (_: Throwable) {}
-            mutePoller = null
-            try { unregisterReceiver(sessionReceiver) } catch (_: Throwable) {}
-            try { muteEffect?.release() } catch (_: Throwable) {}
-            muteEffect = null
-            try { cmdReader?.interrupt() } catch (_: Throwable) {}
-            cmdReader = null
-            try { cmdSocket?.close() } catch (_: Throwable) {}
-            cmdSocket = null
-            try { projection?.stop() } catch (_: Throwable) {}
-            projection = null
-            restoreVolume()
-        } catch (t: Throwable) {
-            logCrash(this, t)
-        }
+            val s = cmdSocket
+            if (s != null && !s.isClosed) {
+                thread { try { val o = s.getOutputStream(); o.write(CMD_SHUTDOWN); o.flush() } catch (_: Throwable) {} }
+            }
+        } catch (_: Throwable) {}
+        try { mutePoller?.interrupt() } catch (_: Throwable) {}
+        mutePoller = null
+        try { unregisterReceiver(sessionReceiver) } catch (_: Throwable) {}
+        // Intentionally do NOT release muteEffect or stop projection here — those have been the
+        // native-abort candidates on Stop. Let the process teardown handle them.
+        muteEffect = null
+        try { cmdReader?.interrupt() } catch (_: Throwable) {}
+        cmdReader = null
+        val s = cmdSocket
+        cmdSocket = null
+        if (s != null) { thread { try { s.close() } catch (_: Throwable) {} } }
+        projection = null
+        restoreVolume()
         try { super.onDestroy() } catch (_: Throwable) {}
     }
 
