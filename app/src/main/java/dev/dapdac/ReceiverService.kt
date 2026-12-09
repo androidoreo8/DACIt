@@ -1,5 +1,8 @@
 package dev.dapdac
 
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -7,6 +10,7 @@ import android.media.*
 import android.os.Build
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
+import androidx.core.app.NotificationCompat
 import java.io.DataInputStream
 import java.io.FileInputStream
 import java.io.IOException
@@ -22,21 +26,39 @@ class ReceiverService : Service() {
         var instance: ReceiverService? = null
         private val commandQueue = ConcurrentLinkedQueue<Int>()
         fun sendCommandStatic(cmd: Int) { commandQueue.offer(cmd) }
+        const val ACTION_PLAY = "dev.dapdac.RX_PLAY"
+        const val ACTION_PAUSE = "dev.dapdac.RX_PAUSE"
+        const val ACTION_NEXT = "dev.dapdac.RX_NEXT"
+        const val ACTION_PREV = "dev.dapdac.RX_PREV"
+        const val ACTION_END = "dev.dapdac.RX_END"
     }
 
     @Volatile private var running = false
     @Volatile private var destroying = false
     private var server: ServerSocket? = null
+    private var cmdServer: ServerSocket? = null
     private var disco: DatagramSocket? = null
     @Volatile private var commandOut: OutputStream? = null
     private var activeSocket: Socket? = null
+    @Volatile private var cmdIn: InputStream? = null
 
     override fun onCreate() { super.onCreate(); instance = this }
     override fun onBind(i: Intent?) = null
 
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
         try {
+            createChannel()
             goForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK, "Receiver running")
+            updateNotification()
+
+            when (i?.action) {
+                ACTION_PLAY -> { MediaControlListener.play(); return START_STICKY }
+                ACTION_PAUSE -> { MediaControlListener.pause(); return START_STICKY }
+                ACTION_NEXT -> { MediaControlListener.next(); return START_STICKY }
+                ACTION_PREV -> { MediaControlListener.prev(); return START_STICKY }
+                ACTION_END -> { stopSelf(); return START_STICKY }
+            }
+
             val acc = i?.getParcelableExtra<UsbAccessory>("acc")
             if (acc != null) {
                 Bus.rxStatus = "Switching to USB accessory…"
@@ -58,6 +80,7 @@ class ReceiverService : Service() {
                 Bus.rxStatus = "Network mode started"
                 thread { try { discoveryLoop() } catch (t: Throwable) { logCrash(this@ReceiverService, t) } }
                 thread { try { loop() } catch (t: Throwable) { logCrash(this@ReceiverService, t) } }
+                thread { try { cmdLoop() } catch (t: Throwable) { logCrash(this@ReceiverService, t) } }
             } else {
                 Bus.rxStatus = "Receiver already running (network mode)"
             }
@@ -66,6 +89,31 @@ class ReceiverService : Service() {
             Bus.rxStatus = "Start failed: ${t.javaClass.simpleName}: ${t.message}"
         }
         return START_STICKY
+    }
+
+    private fun createChannel() {
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel("dac", "DACIt", NotificationManager.IMPORTANCE_LOW))
+    }
+
+    private fun updateNotification() {
+        fun pi(action: String, code: Int): PendingIntent = PendingIntent.getService(this, code,
+            Intent(this, ReceiverService::class.java).setAction(action),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val builder = NotificationCompat.Builder(this, "dac")
+            .setContentTitle("DACIt receiver")
+            .setContentText(Bus.rxStatus)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .addAction(android.R.drawable.ic_media_previous, "Prev", pi(ACTION_PREV, 11))
+            .addAction(android.R.drawable.ic_media_play, "Play", pi(ACTION_PLAY, 12))
+            .addAction(android.R.drawable.ic_media_pause, "Pause", pi(ACTION_PAUSE, 13))
+            .addAction(android.R.drawable.ic_media_next, "Next", pi(ACTION_NEXT, 14))
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "End", pi(ACTION_END, 15))
+            .setOngoing(true)
+        try {
+            getSystemService(NotificationManager::class.java).notify(2, builder.build())
+        } catch (_: Throwable) {}
     }
 
     private fun discoveryLoop() {
@@ -82,18 +130,67 @@ class ReceiverService : Service() {
         } catch (_: Exception) {}
     }
 
+    private fun cmdLoop() {
+        var bound: ServerSocket? = null
+        var tries = 0
+        while (running && bound == null && tries < 20) {
+            tries++
+            try { bound = ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(CMD_PORT)) } }
+            catch (_: Exception) { if (!running) break; try { Thread.sleep(150) } catch (_: InterruptedException) { return } }
+        }
+        if (bound == null) return
+        cmdServer = bound
+        while (running) {
+            try {
+                val s = bound.accept()
+                s.tcpNoDelay = true
+                cmdIn = s.getInputStream()
+                val out = s.getOutputStream()
+                val cmdBuf = ByteArray(1)
+                while (running) {
+                    val n = cmdIn?.read(cmdBuf) ?: -1
+                    if (n < 0) break
+                    if (n == 1) {
+                        val c = cmdBuf[0].toInt() and 0xFF
+                        if (c == CMD_SHUTDOWN) {
+                            Bus.rxStatus = "Sender stopped"
+                            running = false
+                            stopSelf()
+                            break
+                        }
+                        handleIncoming(c)
+                    }
+                }
+                try { s.close() } catch (_: Throwable) {}
+                cmdIn = null
+            } catch (_: InterruptedException) { return }
+            catch (_: Exception) { if (!running) break }
+        }
+    }
+
+    private fun handleIncoming(cmd: Int) {
+        when (cmd) {
+            CMD_PLAY -> MediaControlListener.play()
+            CMD_PAUSE -> MediaControlListener.pause()
+            CMD_NEXT -> MediaControlListener.next()
+            CMD_PREV -> MediaControlListener.prev()
+            else -> {}
+        }
+    }
+
     private fun loop() {
         var bound: ServerSocket? = null
         var tries = 0
         while (running && bound == null && tries < 20) {
             tries++
             try { bound = ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(PORT)) } }
-            catch (_: Exception) { if (!running) break; Bus.rxStatus = "Binding :$PORT… ($tries)"; Thread.sleep(150) }
+            catch (_: Exception) { if (!running) break; Bus.rxStatus = "Binding :$PORT… ($tries)"; try { Thread.sleep(150) } catch (_: InterruptedException) { return } }
         }
         if (bound == null) { Bus.rxStatus = "Could not bind :$PORT"; running = false; return }
         server = bound
         while (running) {
             Bus.rxStatus = "Waiting for a sender…"
+            updateNotification()
             try {
                 val s = server!!.accept()
                 s.tcpNoDelay = true
@@ -105,7 +202,13 @@ class ReceiverService : Service() {
                 activeSocket = s
                 commandOut = s.getOutputStream()
                 Bus.rxStatus = "Playing from ${s.inetAddress.hostAddress}"
+                updateNotification()
                 try { play(d, rate, ch) } catch (t: Throwable) { logCrash(this, t); Bus.rxStatus = "Play failed: ${t.javaClass.simpleName}: ${t.message}" }
+                // Sender disconnected → update UI.
+                Bus.rxOn = false
+                Bus.rxStatus = "Sender stopped"
+                Bus.audioInfo = ""
+                updateNotification()
             } catch (e: Exception) { if (!running) break }
         }
         try { activeSocket?.close() } catch (_: Exception) {}
@@ -123,7 +226,7 @@ class ReceiverService : Service() {
                 if (!running) break
                 failed = true
                 Bus.rxStatus = "USB error: ${e.javaClass.simpleName}: ${e.message ?: ""} — retrying ($attempt/3)"
-                Thread.sleep(500)
+                try { Thread.sleep(500) } catch (_: InterruptedException) { return }
             }
         }
         if (failed) Bus.rxStatus += " — gave up, unplug and replug the cable"
@@ -144,6 +247,7 @@ class ReceiverService : Service() {
             if (magic != MAGIC) { Bus.rxStatus = "USB: bad magic"; return }
             commandOut = java.io.FileOutputStream(it.fileDescriptor)
             Bus.rxStatus = "Playing over USB cable"
+            updateNotification()
             try { play(d, rate, ch) } finally { commandOut = null }
         }
     }
@@ -158,14 +262,12 @@ class ReceiverService : Service() {
         val chunk = burst * frame
         val min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
 
-        // Lower the DAP's media volume to ~10% of max so the stream doesn't blast.
         try {
             val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
             val target = maxOf(1, (max * 0.10f).roundToInt())
             am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
         } catch (t: Throwable) { logCrash(this, t) }
 
-        // Request focus: pauses whatever local player was playing on the DAP.
         var focusOk = false
         try {
             @Suppress("DEPRECATION")
@@ -195,6 +297,7 @@ class ReceiverService : Service() {
 
         Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms"
         Bus.audioInfo = info(0, 0)
+        updateNotification()
 
         val buf = ByteArray(chunk)
         var lastUnder = 0; var goodStreak = 0; var drops = 0; var shrinkAfter = 500
@@ -259,7 +362,6 @@ class ReceiverService : Service() {
         } finally {
             Bus.audioInfo = ""
             try { t.stop(); t.release() } catch (_: Throwable) {}
-            // Pause whatever's playing locally (mimic wired-unplug), then release focus.
             try { MediaControlListener.pause() } catch (_: Throwable) {}
             if (focusOk) { try { am.abandonAudioFocus(null) } catch (_: Throwable) {} }
         }
@@ -273,9 +375,13 @@ class ReceiverService : Service() {
             running = false; Bus.rxOn = false; Bus.rxStatus = "Stopped"; Bus.audioInfo = ""
             try {
                 val co = commandOut
-                if (co != null) { co.write(CMD_SHUTDOWN); co.flush() }
+                if (co != null) {
+                    thread { try { co.write(CMD_SHUTDOWN); co.flush() } catch (_: Throwable) {} }
+                    try { Thread.sleep(50) } catch (_: InterruptedException) {}
+                }
             } catch (_: Throwable) {}
             try { server?.close() } catch (_: Exception) {}
+            try { cmdServer?.close() } catch (_: Exception) {}
             try { disco?.close() } catch (_: Exception) {}
             commandOut = null
             try { activeSocket?.close() } catch (_: Exception) {}
