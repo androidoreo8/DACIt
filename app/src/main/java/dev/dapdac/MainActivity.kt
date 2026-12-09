@@ -73,19 +73,15 @@ class MainActivity : ComponentActivity() {
             try { logCrash(this, t) } catch (_: Throwable) {}
             try { prev?.uncaughtException(thread, t) } catch (_: Throwable) {}
         }
-
         try { Prefs.load(this) } catch (t: Throwable) { logCrash(this, t) }
-
         requestMissingPermissions()
         notificationGranted = try { MediaControlListener.isGranted(this) } catch (_: Throwable) { false }
         if (!notificationGranted && !Prefs.neverAsk(this)) showNotificationPrompt = true
         try { initPhysicalMediaSession() } catch (t: Throwable) { logCrash(this, t) }
         try { handle(intent) } catch (t: Throwable) { logCrash(this, t) }
         try { checkExistingAccessory() } catch (t: Throwable) { logCrash(this, t) }
-
-        try {
-            setContent { App(this) }
-        } catch (t: Throwable) {
+        try { setContent { App(this) } }
+        catch (t: Throwable) {
             logCrash(this, t)
             setContent {
                 MaterialTheme {
@@ -214,7 +210,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Auto-scan with 30 s cooldown, or force=true for manual button. */
     fun scan(force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && now - Bus.lastScanMs < 30_000) return
@@ -246,7 +241,7 @@ class MainActivity : ComponentActivity() {
 
     fun toggleReceiver() {
         val i = Intent(this, ReceiverService::class.java)
-        if (Bus.rxOn) { Bus.rxOn = false; Bus.rxStatus = "Stopped"; Bus.audioInfo = ""; stopService(i) }
+        if (Bus.rxOn) { Bus.rxOn = false; Bus.rxPaused = false; Bus.rxStatus = "Stopped"; Bus.audioInfo = ""; stopService(i) }
         else { Bus.rxOn = true; startForegroundService(i) }
     }
 
@@ -277,6 +272,31 @@ class MainActivity : ComponentActivity() {
         } else {
             ReceiverService.sendCommandStatic(cmd)
         }
+    }
+
+    fun toggleStreamPause() {
+        if (Bus.txOn) {
+            Bus.txPaused = !Bus.txPaused
+            val sink = Bus.senderCommandSink
+            val op = if (Bus.txPaused) CMD_PAUSE_STREAM else CMD_RESUME_STREAM
+            if (sink != null) sink(op)
+        }
+    }
+
+    fun toggleReceiverPause() {
+        if (!Bus.rxOn) return
+        Bus.rxPaused = !Bus.rxPaused
+        val op = if (Bus.rxPaused) CMD_PAUSE_STREAM else CMD_RESUME_STREAM
+        ReceiverService.instance?.let {
+            try {
+                val intent = Intent(this, ReceiverService::class.java).setAction(
+                    if (Bus.rxPaused) ReceiverService.ACTION_TOGGLE else ReceiverService.ACTION_TOGGLE
+                )
+                startService(intent)
+            } catch (_: Throwable) {}
+        }
+        // Simpler: send via commandOut through the existing queue
+        ReceiverService.sendCommandStatic(op)
     }
 
     fun copyHotspotInfo() {
@@ -343,6 +363,11 @@ fun humanize(status: String): String {
         status.startsWith("DAP stopped") -> status
         status.startsWith("Sender stopped") -> status
         status.startsWith("Sender-side remap is not available over USB") -> status
+        status.startsWith("poller clamped") -> status
+        status.startsWith("stream start") -> status
+        status.startsWith("restoreVolume") -> status
+        status.startsWith("Forward volume") -> status
+        status.startsWith("play start") -> status
         status.contains("Connection refused") -> "The DAP isn't listening. Start the receiver first."
         status.contains("Screen capture failed") -> "Screen capture permission was denied or expired. Tap Start streaming again."
         status.contains("no controller") -> "No media player is active. Play something first."
@@ -471,8 +496,11 @@ fun humanize(status: String): String {
                 style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton({ act.sendMediaCommand(CMD_PREV) }, Modifier.weight(1f)) { Text("⏮") }
-                OutlinedButton({ act.sendMediaCommand(CMD_PLAY) }, Modifier.weight(1f)) { Text("▶") }
-                OutlinedButton({ act.sendMediaCommand(CMD_PAUSE) }, Modifier.weight(1f)) { Text("⏸") }
+                OutlinedButton({
+                    Bus.rxPaused = !Bus.rxPaused
+                    val op = if (Bus.rxPaused) CMD_PAUSE_STREAM else CMD_RESUME_STREAM
+                    ReceiverService.sendCommandStatic(op)
+                }, Modifier.weight(1f)) { Text(if (Bus.rxPaused) "▶" else "⏸") }
                 OutlinedButton({ act.sendMediaCommand(CMD_NEXT) }, Modifier.weight(1f)) { Text("⏭") }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -484,10 +512,7 @@ fun humanize(status: String): String {
 }
 
 @Composable fun SenderScreen(act: MainActivity) {
-    LaunchedEffect(Unit) {
-        act.scan(force = false)
-        act.refreshUsb(force = false)
-    }
+    LaunchedEffect(Unit) { act.scan(force = false); act.refreshUsb(force = false) }
     StatusCard("Sender status", Bus.txStatus)
     AudioInfoCard("Capture telemetry", Bus.senderInfo)
 
@@ -583,6 +608,16 @@ fun humanize(status: String): String {
         Transport.HOTSPOT -> Bus.hotspotHost.isNotBlank()
     }
     ToggleButton(Bus.txOn, "Streaming — tap to stop", "Start streaming", canStart) { act.toggleSender() }
+    if (Bus.txOn) {
+        OutlinedButton({
+            Bus.txPaused = !Bus.txPaused
+            val op = if (Bus.txPaused) CMD_PAUSE_STREAM else CMD_RESUME_STREAM
+            val sink = Bus.senderCommandSink
+            sink?.invoke(op)
+        }, Modifier.fillMaxWidth().height(48.dp)) {
+            Text(if (Bus.txPaused) "▶ Resume stream" else "⏸ Pause stream")
+        }
+    }
 }
 
 @Composable fun QrDialog(ssid: String, pass: String, onClose: () -> Unit) {
