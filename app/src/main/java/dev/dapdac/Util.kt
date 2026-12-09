@@ -40,8 +40,13 @@ object Bus {
     var sampleRate by mutableStateOf(48000)
     var remapButtons by mutableStateOf(false)
     var rxRemap by mutableStateOf(RemapMode.Off)
-    /** Receiver-side: force minimal AudioTrack buffer, disable adaptive growth. Higher underrun risk on weak links. */
     var lowLatency by mutableStateOf(false)
+
+    /** Live audio info from the receiver's play() loop. Empty when not playing. */
+    var audioInfo by mutableStateOf("")
+
+    /** Bridge so MainActivity (sender side) can push a command through SenderService's open stream. */
+    @Volatile var senderCommandSink: ((Int) -> Unit)? = null
 
     var transport by mutableStateOf(Transport.USB)
     var usb: Boolean
