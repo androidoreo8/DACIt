@@ -54,7 +54,7 @@ class SenderService : Service() {
     override fun onStartCommand(i: Intent, f: Int, id: Int): Int {
         try {
             getSystemService(NotificationManager::class.java)
-                .createNotificationChannel(NotificationChannel("dac", "DACIt", NotificationManager.IMPORTANCE_LOW))
+                .createNotificationChannel(android.app.NotificationChannel("dac", "DACIt", NotificationManager.IMPORTANCE_LOW))
             goForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION, "Streaming to receiver")
 
             val transport = runCatching { Transport.valueOf(i.getStringExtra("transport") ?: "USB") }.getOrDefault(Transport.USB)
