@@ -77,16 +77,14 @@ class MainActivity : ComponentActivity() {
         try { initPhysicalMediaSession() } catch (_: Throwable) {}
         handle(intent)
         checkExistingAccessory()
-        try {
-            setContent { App(this) }
-        } catch (t: Throwable) {
+        try { setContent { App(this) } }
+        catch (t: Throwable) {
             android.util.Log.e("DACIt", "Compose crash", t)
             setContent {
                 MaterialTheme {
                     Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("DACIt couldn't start.", style = MaterialTheme.typography.titleLarge)
-                        Text("${t.javaClass.simpleName}: ${t.message ?: "no message"}",
-                            style = MaterialTheme.typography.bodyMedium)
+                        Text("${t.javaClass.simpleName}: ${t.message ?: "no message"}", style = MaterialTheme.typography.bodyMedium)
                         Button({ recreate() }) { Text("Restart") }
                     }
                 }
@@ -126,35 +124,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(i: Intent) { super.onNewIntent(i); handle(i) }
 
-    override fun onStart() {
-        super.onStart()
-        physicalMediaSession?.isActive = true
-    }
-
-    override fun onStop() {
-        physicalMediaSession?.isActive = false
-        super.onStop()
-    }
-
-    override fun onDestroy() {
-        physicalMediaSession?.release()
-        physicalMediaSession = null
-        super.onDestroy()
-    }
+    override fun onStart() { super.onStart(); physicalMediaSession?.isActive = true }
+    override fun onStop() { physicalMediaSession?.isActive = false; super.onStop() }
+    override fun onDestroy() { physicalMediaSession?.release(); physicalMediaSession = null; super.onDestroy() }
 
     private fun initPhysicalMediaSession() {
         if (physicalMediaSession != null) return
         val session = MediaSession(this, "DACItPhysical")
         val mediaButtonIntent = Intent(Intent.ACTION_MEDIA_BUTTON).setClass(this, MainActivity::class.java)
-        val pending = PendingIntent.getActivity(
-            this, 0, mediaButtonIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-        )
+        val pending = PendingIntent.getActivity(this, 0, mediaButtonIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
         session.setMediaButtonReceiver(pending)
-        session.setFlags(
-            MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
-            MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
-        )
+        session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
         session.setCallback(object : MediaSession.Callback() {
             override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
                 val keyEvent = mediaButtonIntent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT) ?: return false
@@ -170,12 +151,9 @@ class MainActivity : ComponentActivity() {
     private fun handleKey(code: Int): Boolean {
         if (Bus.rxOn && Bus.rxRemap != RemapMode.Off) {
             val isVolume = code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN
-            val isMedia = code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
-                    code == KeyEvent.KEYCODE_MEDIA_PLAY ||
-                    code == KeyEvent.KEYCODE_MEDIA_PAUSE ||
-                    code == KeyEvent.KEYCODE_MEDIA_NEXT ||
-                    code == KeyEvent.KEYCODE_MEDIA_PREVIOUS ||
-                    code == KeyEvent.KEYCODE_HEADSETHOOK
+            val isMedia = code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || code == KeyEvent.KEYCODE_MEDIA_PLAY ||
+                    code == KeyEvent.KEYCODE_MEDIA_PAUSE || code == KeyEvent.KEYCODE_MEDIA_NEXT ||
+                    code == KeyEvent.KEYCODE_MEDIA_PREVIOUS || code == KeyEvent.KEYCODE_HEADSETHOOK
             val allowed = when (Bus.rxRemap) {
                 RemapMode.MediaOnly -> isMedia
                 RemapMode.All -> isMedia || isVolume
@@ -215,8 +193,7 @@ class MainActivity : ComponentActivity() {
                 else -> -1
             }
             if (cmd != -1) {
-                sendMediaCommand(cmd)
-                Bus.txStatus = "Sent CMD_$cmd → DAP"
+                sendMediaCommand(cmd)   // now goes through SenderService's socket
                 return true
             }
         }
@@ -262,18 +239,15 @@ class MainActivity : ComponentActivity() {
 
     fun toggleReceiver() {
         val i = Intent(this, ReceiverService::class.java)
-        if (Bus.rxOn) {
-            Bus.rxOn = false; Bus.rxStatus = "Stopped"; stopService(i)
-        } else {
-            Bus.rxOn = true; startForegroundService(i)
-        }
+        if (Bus.rxOn) { Bus.rxOn = false; Bus.rxStatus = "Stopped"; Bus.audioInfo = ""; stopService(i) }
+        else { Bus.rxOn = true; startForegroundService(i) }
     }
 
     fun toggleHotspot() {
         val receiverIntent = Intent(this, ReceiverService::class.java)
         if (Bus.hotspotIp.isNotBlank()) {
             HotspotHelper.stop()
-            Bus.hotspotIp = ""; Bus.hotspotSsid = ""; Bus.hotspotPass = ""
+            Bus.hotspotIp = ""; Bus.hotspotSsid = ""; Bus.hotspotPass = ""; Bus.audioInfo = ""
             if (Bus.rxOn) { Bus.rxOn = false; stopService(receiverIntent) }
             Bus.rxStatus = "Stopped"
         } else {
@@ -288,15 +262,23 @@ class MainActivity : ComponentActivity() {
     }
     fun stopDirectListen() = WifiDirectHelper.stopListen()
 
+    /**
+     * Commands go to different places depending on which side this device is on:
+     *  - sender (txOn): through SenderService's live socket to the DAP
+     *  - receiver (rxOn): into ReceiverService's queue (drained by play())
+     */
     fun sendMediaCommand(cmd: Int) {
-        ReceiverService.sendCommandStatic(cmd)
+        if (Bus.txOn) {
+            val sink = Bus.senderCommandSink
+            if (sink != null) sink(cmd)
+            else Bus.txStatus = "Connect first — command channel not open"
+        } else {
+            ReceiverService.sendCommandStatic(cmd)
+        }
     }
 
     fun copyHotspotInfo() {
-        val text = "DACIt Hotspot\n" +
-            "IP: ${Bus.hotspotIp}\n" +
-            "SSID: ${Bus.hotspotSsid}\n" +
-            "Password: ${Bus.hotspotPass}"
+        val text = "DACIt Hotspot\nIP: ${Bus.hotspotIp}\nSSID: ${Bus.hotspotSsid}\nPassword: ${Bus.hotspotPass}"
         val cm = getSystemService(ClipboardManager::class.java)
         cm.setPrimaryClip(ClipData.newPlainText("DACIt hotspot", text))
         Toast.makeText(this, "Hotspot info copied", Toast.LENGTH_SHORT).show()
@@ -304,30 +286,22 @@ class MainActivity : ComponentActivity() {
 
     fun openQr() { showQr = true }
     fun closeQr() { showQr = false }
-
-    fun openNotificationSettings() {
-        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-    }
-
+    fun openNotificationSettings() { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
     fun openAppInfo() {
-        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-            data = Uri.parse("package:$packageName")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        startActivity(intent)
+        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$packageName"); addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        })
     }
-
     fun isNotificationGranted(): Boolean = notificationGranted
-
     fun setNeverAskAgain() {
         neverAskAgain = true
-        getSharedPreferences("dacit", MODE_PRIVATE).edit()
-            .putBoolean("never_ask_notification", true).apply()
+        getSharedPreferences("dacit", MODE_PRIVATE).edit().putBoolean("never_ask_notification", true).apply()
     }
 
     fun toggleSender() {
         if (Bus.txOn) {
             Bus.txOn = false; Bus.txStatus = "Stopped"
+            Bus.senderCommandSink = null
             stopService(Intent(this, SenderService::class.java))
         } else startStream()
     }
@@ -349,8 +323,7 @@ class MainActivity : ComponentActivity() {
             }
             Transport.NETWORK -> if (Bus.target.isNotBlank()) launchProjection()
             Transport.DIRECT -> WifiDirectHelper.connect(this) { ip ->
-                Bus.directHost = ip
-                runOnUiThread { launchProjection() }
+                Bus.directHost = ip; runOnUiThread { launchProjection() }
             }
             Transport.HOTSPOT -> {
                 if (Bus.hotspotHost.isBlank()) { Bus.txStatus = "Enter the hotspot IP from the DAP screen"; return }
@@ -374,18 +347,15 @@ fun humanize(status: String): String {
         status.startsWith("Waiting for the DAP's listener") -> status
         status.startsWith("Receiver key") -> status
         status.startsWith("Sent CMD_") -> status
+        status.startsWith("No command channel") -> status
         status.contains("SocketException") || status.contains("Broken pipe") ->
             "Connection lost. Check the cable or Wi-Fi, then tap Start streaming again."
-        status.contains("Connection refused") ->
-            "The DAP isn't listening. Start the receiver first."
-        status.contains("UnknownHost") || status.contains("NoRouteToHost") ->
-            "Can't reach that IP. Check the DAP's IP on its screen."
-        status.contains("Screen capture failed") ->
-            "Screen capture permission was denied or expired. Tap Start streaming again."
+        status.contains("Connection refused") -> "The DAP isn't listening. Start the receiver first."
+        status.contains("UnknownHost") || status.contains("NoRouteToHost") -> "Can't reach that IP. Check the DAP's IP on its screen."
+        status.contains("Screen capture failed") -> "Screen capture permission was denied or expired. Tap Start streaming again."
         status.contains("Mute unavailable") || status.contains("Session mute unavailable") ->
             "App-level mute isn't supported on this device. The phone volume is still lowered."
-        status.contains("no controller") ->
-            "No media player is active. Play something first, then try the button."
+        status.contains("no controller") -> "No media player is active. Play something first, then try the button."
         status.contains("sent to ") -> status
         status.contains("Command failed") -> "Media command failed. Reconnect and retry."
         else -> status
@@ -407,23 +377,12 @@ fun humanize(status: String): String {
             }
         }
         if (act.showQr) QrDialog(Bus.hotspotSsid, Bus.hotspotPass, onClose = { act.closeQr() })
-        if (act.showNotificationPrompt) {
-            NotificationAccessDialog(
-                onDismiss = { act.showNotificationPrompt = false },
-                onOpenAppInfo = {
-                    act.showNotificationPrompt = false
-                    act.openAppInfo()
-                },
-                onOpenSettings = {
-                    act.showNotificationPrompt = false
-                    act.openNotificationSettings()
-                },
-                onNeverAskAgain = {
-                    act.setNeverAskAgain()
-                    act.showNotificationPrompt = false
-                }
-            )
-        }
+        if (act.showNotificationPrompt) NotificationAccessDialog(
+            onDismiss = { act.showNotificationPrompt = false },
+            onOpenAppInfo = { act.showNotificationPrompt = false; act.openAppInfo() },
+            onOpenSettings = { act.showNotificationPrompt = false; act.openNotificationSettings() },
+            onNeverAskAgain = { act.setNeverAskAgain(); act.showNotificationPrompt = false }
+        )
     }
 }
 
@@ -434,10 +393,18 @@ fun humanize(status: String): String {
     }
 }
 
-@Composable fun ToggleButton(
-    on: Boolean, onLabel: String, offLabel: String,
-    enabled: Boolean = true, onClick: () -> Unit
-) {
+@Composable fun AudioInfoCard() = Card(Modifier.fillMaxWidth()) {
+    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Audio info", style = MaterialTheme.typography.titleSmall)
+        Text(
+            Bus.audioInfo.ifBlank { "Not playing" },
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (Bus.audioInfo.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+@Composable fun ToggleButton(on: Boolean, onLabel: String, offLabel: String, enabled: Boolean = true, onClick: () -> Unit) {
     if (on) Button(onClick, Modifier.fillMaxWidth().height(56.dp)) { Text("● $onLabel") }
     else OutlinedButton(onClick, Modifier.fillMaxWidth().height(56.dp), enabled = enabled) { Text(offLabel) }
 }
@@ -449,6 +416,8 @@ fun humanize(status: String): String {
 @Composable fun ReceiverScreen(act: MainActivity) {
     val acc = act.packageManager.hasSystemFeature("android.hardware.usb.accessory")
     StatusCard("Receiver status", Bus.rxStatus)
+    AudioInfoCard()
+
     Text(
         "USB cable: plug into the source phone and start streaming there.\n" +
         "Network: USB tethering or same Wi-Fi, then Start receiver.\n" +
@@ -456,6 +425,18 @@ fun humanize(status: String): String {
         if (acc) "USB cable mode: supported." else "USB cable mode: not reported by this device.",
         style = MaterialTheme.typography.bodyMedium
     )
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Text(
+                "Note: while the sender's \"Mute phone speaker\" toggle is on, the source phone's volume keys are hard-locked to silent. " +
+                "Use the media controls below to change the DAC's playback level instead.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+
     ToggleButton(Bus.rxOn, "Receiver ON — tap to stop", "Start receiver") { act.toggleReceiver() }
     ToggleButton(Bus.hotspotIp.isNotBlank(),
         "Hotspot ON — tap to stop (stops receiver too)",
@@ -481,12 +462,9 @@ fun humanize(status: String): String {
             Text("When on, this DAP's physical buttons act on the source phone instead of locally.",
                 style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(Bus.rxRemap == RemapMode.Off,
-                    { Bus.rxRemap = RemapMode.Off }, label = { Text("Off") })
-                FilterChip(Bus.rxRemap == RemapMode.MediaOnly,
-                    { Bus.rxRemap = RemapMode.MediaOnly }, label = { Text("Media only") })
-                FilterChip(Bus.rxRemap == RemapMode.All,
-                    { Bus.rxRemap = RemapMode.All }, label = { Text("Media + volume") })
+                FilterChip(Bus.rxRemap == RemapMode.Off, { Bus.rxRemap = RemapMode.Off }, label = { Text("Off") })
+                FilterChip(Bus.rxRemap == RemapMode.MediaOnly, { Bus.rxRemap = RemapMode.MediaOnly }, label = { Text("Media only") })
+                FilterChip(Bus.rxRemap == RemapMode.All, { Bus.rxRemap = RemapMode.All }, label = { Text("Media + volume") })
             }
         }
     }
@@ -529,12 +507,8 @@ fun humanize(status: String): String {
                 Text("Notification access needed", style = MaterialTheme.typography.titleSmall)
                 Text("Media controls and reliable mute need Notification Access. Grant it once in Settings.",
                     style = MaterialTheme.typography.bodySmall)
-                OutlinedButton({ act.openAppInfo() }, Modifier.fillMaxWidth()) {
-                    Text("Open app info (allow restricted settings)")
-                }
-                OutlinedButton({ act.openNotificationSettings() }, Modifier.fillMaxWidth()) {
-                    Text("Open notification access settings")
-                }
+                OutlinedButton({ act.openAppInfo() }, Modifier.fillMaxWidth()) { Text("Open app info (allow restricted settings)") }
+                OutlinedButton({ act.openNotificationSettings() }, Modifier.fillMaxWidth()) { Text("Open notification access settings") }
             }
         }
     }
@@ -559,9 +533,7 @@ fun humanize(status: String): String {
                 Transport.NETWORK -> {
                     if (Bus.found.isEmpty()) Text("No receivers found yet. Start the receiver on the DAP, then scan.",
                         style = MaterialTheme.typography.bodySmall)
-                    Bus.found.forEach { (n, ip) ->
-                        FilterChip(Bus.target == ip, { Bus.target = ip }, label = { Text("$n · $ip") })
-                    }
+                    Bus.found.forEach { (n, ip) -> FilterChip(Bus.target == ip, { Bus.target = ip }, label = { Text("$n · $ip") }) }
                     OutlinedTextField(Bus.target, { Bus.target = it }, singleLine = true,
                         modifier = Modifier.fillMaxWidth(), label = { Text("Receiver address") })
                     OutlinedButton({ act.scan() }) { Text("Scan for receivers") }
@@ -597,7 +569,7 @@ fun humanize(status: String): String {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Mute phone speaker", style = MaterialTheme.typography.titleMedium)
-            Text("DAC also mutes — Android limitation", style = MaterialTheme.typography.bodySmall)
+            Text("Hard-locks the source volume to silent while streaming", style = MaterialTheme.typography.bodySmall)
         }
         Switch(Bus.mute, { Bus.mute = it })
     }
@@ -622,66 +594,49 @@ fun humanize(status: String): String {
 fun QrDialog(ssid: String, pass: String, onClose: () -> Unit) {
     if (ssid.isBlank() || pass.isBlank()) {
         Dialog(onDismissRequest = onClose) {
-            Card {
-                Column(Modifier.padding(24.dp)) {
-                    Text("Hotspot credentials are empty. Start the hotspot first.")
-                    Spacer(Modifier.height(12.dp))
-                    Button(onClick = onClose) { Text("Close") }
-                }
-            }
+            Card { Column(Modifier.padding(24.dp)) {
+                Text("Hotspot credentials are empty. Start the hotspot first.")
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = onClose) { Text("Close") }
+            } }
         }
         return
     }
     val payload = "WIFI:T:WPA;S:$ssid;P:$pass;;"
     val bitmap = remember(payload) { generateQr(payload) }
     Dialog(onDismissRequest = onClose) {
-        Card {
-            Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Scan with the system camera", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(12.dp))
-                bitmap?.let {
-                    Image(it.asImageBitmap(), contentDescription = "Wi-Fi QR", modifier = Modifier.size(320.dp))
-                } ?: Text("Could not generate QR")
-                Spacer(Modifier.height(8.dp))
-                Text("SSID: $ssid", style = MaterialTheme.typography.bodyMedium)
-                Text("Password: $pass", style = MaterialTheme.typography.bodyMedium)
-                Spacer(Modifier.height(12.dp))
-                Button(onClick = onClose) { Text("Close") }
-            }
-        }
+        Card { Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("Scan with the system camera", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(12.dp))
+            bitmap?.let { Image(it.asImageBitmap(), contentDescription = "Wi-Fi QR", modifier = Modifier.size(320.dp)) }
+                ?: Text("Could not generate QR")
+            Spacer(Modifier.height(8.dp))
+            Text("SSID: $ssid", style = MaterialTheme.typography.bodyMedium)
+            Text("Password: $pass", style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = onClose) { Text("Close") }
+        } }
     }
 }
 
 @Composable
-fun NotificationAccessDialog(
-    onDismiss: () -> Unit,
-    onOpenAppInfo: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onNeverAskAgain: () -> Unit
-) {
+fun NotificationAccessDialog(onDismiss: () -> Unit, onOpenAppInfo: () -> Unit, onOpenSettings: () -> Unit, onNeverAskAgain: () -> Unit) {
     Dialog(onDismissRequest = onDismiss) {
-        Card {
-            Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Enable notification access", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "DACIt needs Notification Access to control playback and reliably mute the source phone. " +
-                    "Because DACIt was sideloaded (not installed from Google Play), Android 13+ requires you to allow restricted settings first.",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Text(
-                    "Step 1: Tap 'Open app info' below, then tap the three-dot menu (⋮) in the top-right and choose 'Allow restricted settings'.\n" +
-                    "Step 2: Come back and tap 'Open notification access', then enable DACIt.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton(onDismiss, Modifier.weight(1f)) { Text("Later") }
-                    OutlinedButton(onOpenAppInfo, Modifier.weight(1f)) { Text("Open app info") }
-                }
-                Button(onOpenSettings, Modifier.fillMaxWidth()) { Text("Open notification access") }
-                TextButton(onNeverAskAgain, Modifier.fillMaxWidth()) { Text("Don't ask again") }
+        Card { Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Enable notification access", style = MaterialTheme.typography.titleMedium)
+            Text("DACIt needs Notification Access to control playback and reliably mute the source phone. " +
+                "Because DACIt was sideloaded (not installed from Google Play), Android 13+ requires you to allow restricted settings first.",
+                style = MaterialTheme.typography.bodyMedium)
+            Text("Step 1: Tap 'Open app info' below, then tap the three-dot menu (⋮) in the top-right and choose 'Allow restricted settings'.\n" +
+                "Step 2: Come back and tap 'Open notification access', then enable DACIt.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(onDismiss, Modifier.weight(1f)) { Text("Later") }
+                OutlinedButton(onOpenAppInfo, Modifier.weight(1f)) { Text("Open app info") }
             }
-        }
+            Button(onOpenSettings, Modifier.fillMaxWidth()) { Text("Open notification access") }
+            TextButton(onNeverAskAgain, Modifier.fillMaxWidth()) { Text("Don't ask again") }
+        } }
     }
 }
 
