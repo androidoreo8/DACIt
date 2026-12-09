@@ -2,6 +2,7 @@ package dev.dapdac
 
 import android.app.*
 import android.content.Context
+import android.os.Environment
 import androidx.compose.runtime.*
 import java.io.File
 import java.io.PrintWriter
@@ -60,7 +61,6 @@ object Bus {
         set(value) { transport = if (value) Transport.USB else Transport.NETWORK }
 }
 
-/** SharedPreferences persistence for user-visible toggles and chips. */
 object Prefs {
     private const val NAME = "dacit"
     private const val KEY_TAB = "last_tab"
@@ -108,16 +108,29 @@ object Prefs {
     fun setNeverAsk(ctx: Context) { ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_NEVER_ASK, true).apply() }
 }
 
-/** Append a crash report to the app's external files dir. */
+/**
+ * Writes to Documents/DACIt/DACIt-crash.txt — visible in any file manager on modern Android,
+ * readable over MTP from a PC. Falls back to the app's external files dir if Documents is not writable.
+ */
 fun logCrash(ctx: Context, t: Throwable) {
     try {
-        val dir = ctx.getExternalFilesDir(null) ?: return
+        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "DACIt")
+        if (!dir.exists()) dir.mkdirs()
         val f = File(dir, "DACIt-crash.txt")
         val sw = StringWriter()
         t.printStackTrace(PrintWriter(sw))
         val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         f.appendText("\n=== $ts ===\n${Thread.currentThread().name}\n$sw\n")
-    } catch (_: Throwable) {}
+    } catch (_: Throwable) {
+        try {
+            val dir = ctx.getExternalFilesDir(null) ?: return
+            val f = File(dir, "DACIt-crash.txt")
+            val sw = StringWriter()
+            t.printStackTrace(PrintWriter(sw))
+            val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+            f.appendText("\n=== $ts ===\n${Thread.currentThread().name}\n$sw\n")
+        } catch (_: Throwable) {}
+    }
 }
 
 fun Service.goForeground(type: Int, text: String) {
