@@ -1,7 +1,6 @@
 package dev.dapdac
 
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -58,12 +57,17 @@ class SenderService : Service() {
     private val actionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                ACTION_PAUSE -> { Bus.txPaused = true; updateNotification() }
-                ACTION_RESUME -> { Bus.txPaused = false; updateNotification() }
-                ACTION_END -> {
-                    running = false
-                    stopSelf()
+                ACTION_PAUSE -> {
+                    Bus.txPaused = true
+                    try { cmdOut?.write(CMD_PAUSE_STREAM); cmdOut?.flush() } catch (_: Throwable) {}
+                    updateNotification()
                 }
+                ACTION_RESUME -> {
+                    Bus.txPaused = false
+                    try { cmdOut?.write(CMD_RESUME_STREAM); cmdOut?.flush() } catch (_: Throwable) {}
+                    updateNotification()
+                }
+                ACTION_END -> { running = false; stopSelf() }
             }
         }
     }
@@ -72,7 +76,8 @@ class SenderService : Service() {
 
     override fun onStartCommand(i: Intent, f: Int, id: Int): Int {
         try {
-            createChannel()
+            getSystemService(NotificationManager::class.java)
+                .createNotificationChannel(NotificationChannel("dac", "DACIt", NotificationManager.IMPORTANCE_LOW))
             goForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION, "Streaming to receiver")
             updateNotification()
             try {
@@ -130,11 +135,6 @@ class SenderService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun createChannel() {
-        getSystemService(NotificationManager::class.java)
-            .createNotificationChannel(android.app.NotificationChannel("dac", "DACIt", NotificationManager.IMPORTANCE_LOW))
-    }
-
     private fun updateNotification() {
         val pauseIntent = PendingIntent.getBroadcast(this, 1,
             Intent(ACTION_PAUSE).setPackage(packageName), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -143,15 +143,15 @@ class SenderService : Service() {
         val endIntent = PendingIntent.getBroadcast(this, 3,
             Intent(ACTION_END).setPackage(packageName), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val toggleAction = if (Bus.txPaused)
-            NotificationCompat.Action(android.R.drawable.ic_media_play, "Resume", resumeIntent)
+            NotificationCompat.Action(android.R.drawable.ic_media_play, null, resumeIntent)
         else
-            NotificationCompat.Action(android.R.drawable.ic_media_pause, "Pause", pauseIntent)
+            NotificationCompat.Action(android.R.drawable.ic_media_pause, null, pauseIntent)
         val builder = NotificationCompat.Builder(this, "dac")
             .setContentTitle("DACIt")
             .setContentText(if (Bus.txPaused) "Stream paused" else "Streaming to receiver")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .addAction(toggleAction)
-            .addAction(NotificationCompat.Action(android.R.drawable.ic_menu_close_clear_cancel, "End", endIntent))
+            .addAction(NotificationCompat.Action(android.R.drawable.ic_menu_close_clear_cancel, null, endIntent))
             .setOngoing(true)
         try {
             getSystemService(NotificationManager::class.java).notify(1, builder.build())
@@ -166,13 +166,11 @@ class SenderService : Service() {
             }
             var waited = 0
             while (cmdOut == null && waited < 5000 && running) {
-                Thread.sleep(100); waited += 100
+                try { Thread.sleep(100) } catch (_: InterruptedException) { return }
+                waited += 100
             }
             val o = cmdOut
-            if (o == null) {
-                Bus.txStatus = "No command channel yet (not connected)"
-                return
-            }
+            if (o == null) { Bus.txStatus = "No command channel yet (not connected)"; return }
             o.write(cmd); o.flush()
             Bus.txStatus = "Sent CMD_$cmd → DAP"
         } catch (t: Throwable) {
@@ -188,8 +186,10 @@ class SenderService : Service() {
                 prevVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
                 mutedByUs = true
             }
-            if (am.getStreamVolume(AudioManager.STREAM_MUSIC) > 0) {
+            val before = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (before > 0) {
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+                Bus.txStatus = "poller clamped vol=$before → 0"
             }
         } catch (t: Throwable) { logCrash(this, t) }
     }
@@ -266,6 +266,7 @@ class SenderService : Service() {
     }
 
     private fun streamOnce(mp: MediaProjection, transport: Transport, host: String?, usb: String?, rate: Int) {
+        Bus.txStatus = "stream start · prevVol=$prevVol mutedByUs=$mutedByUs"
         val chunk = rate / 100 * 4
         val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
@@ -300,7 +301,6 @@ class SenderService : Service() {
                 audioSocket = s
                 outStream = s.getOutputStream()
 
-                // Separate command socket — audio stays clean.
                 try {
                     val cs = if (net != null) net.socketFactory.createSocket(host, CMD_PORT) else Socket(host, CMD_PORT)
                     cs.tcpNoDelay = true
@@ -312,22 +312,18 @@ class SenderService : Service() {
                         while (running && !destroying) {
                             try {
                                 val n = cin.read(cmdBuf)
-                                if (n < 0) break
+                                if (n < 0) { Bus.txStatus = "DAP stopped. Stopping."; running = false; stopSelf(); break }
                                 if (n == 1) {
                                     val c = cmdBuf[0].toInt() and 0xFF
-                                    if (c == CMD_SHUTDOWN) {
-                                        Bus.txStatus = "DAP stopped. Stopping."
-                                        running = false
-                                        stopSelf()
-                                        break
+                                    when (c) {
+                                        CMD_SHUTDOWN -> { Bus.txStatus = "DAP stopped. Stopping."; running = false; stopSelf(); break }
+                                        CMD_PAUSE_STREAM -> { Bus.txPaused = true; updateNotification() }
+                                        CMD_RESUME_STREAM -> { Bus.txPaused = false; updateNotification() }
+                                        else -> handleCommand(c)
                                     }
-                                    handleCommand(c)
                                 }
                             } catch (_: IOException) {
-                                Bus.txStatus = "DAP stopped. Stopping."
-                                running = false
-                                stopSelf()
-                                break
+                                Bus.txStatus = "DAP stopped. Stopping."; running = false; stopSelf(); break
                             } catch (_: InterruptedException) { break }
                             catch (t: Throwable) { logCrash(this@SenderService, t); break }
                         }
@@ -336,37 +332,28 @@ class SenderService : Service() {
                     Bus.txStatus = "Command channel failed: ${t.javaClass.simpleName}"
                     logCrash(this, t)
                 }
-                inp = null // incoming handled on command socket
             }
 
             (outStream as? UsbOut)?.let { inp = it.input() }
             if (transport == Transport.USB && inp != null) {
+                val input = inp!!
                 cmdReader = thread(name = "cmd-reader") {
                     val cmdBuf = ByteArray(1)
                     while (running && !destroying) {
                         try {
-                            val n = inp!!.read(cmdBuf)
-                            if (n < 0) {
-                                Bus.txStatus = "DAP stopped. Stopping."
-                                running = false
-                                stopSelf()
-                                break
-                            }
+                            val n = input.read(cmdBuf)
+                            if (n < 0) { Bus.txStatus = "DAP stopped. Stopping."; running = false; stopSelf(); break }
                             if (n == 1) {
                                 val c = cmdBuf[0].toInt() and 0xFF
-                                if (c == CMD_SHUTDOWN) {
-                                    Bus.txStatus = "DAP stopped. Stopping."
-                                    running = false
-                                    stopSelf()
-                                    break
+                                when (c) {
+                                    CMD_SHUTDOWN -> { Bus.txStatus = "DAP stopped. Stopping."; running = false; stopSelf(); break }
+                                    CMD_PAUSE_STREAM -> { Bus.txPaused = true; updateNotification() }
+                                    CMD_RESUME_STREAM -> { Bus.txPaused = false; updateNotification() }
+                                    else -> handleCommand(c)
                                 }
-                                handleCommand(c)
                             }
                         } catch (_: IOException) {
-                            Bus.txStatus = "DAP stopped. Stopping."
-                            running = false
-                            stopSelf()
-                            break
+                            Bus.txStatus = "DAP stopped. Stopping."; running = false; stopSelf(); break
                         } catch (_: InterruptedException) { break }
                         catch (t: Throwable) { logCrash(this@SenderService, t); break }
                     }
@@ -432,10 +419,12 @@ class SenderService : Service() {
                 CMD_NEXT -> Bus.txStatus = "Remote: next → ${runCatching { MediaControlListener.next() }.getOrDefault("error")}"
                 CMD_PREV -> Bus.txStatus = "Remote: prev → ${runCatching { MediaControlListener.prev() }.getOrDefault("error")}"
                 CMD_VOL_UP, CMD_VOL_DOWN -> {
+                    val am = getSystemService(AudioManager::class.java)
+                    val volBefore = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    Bus.txStatus = "Remote: CMD_$cmd · mute=$Bus.mute volBefore=$volBefore"
                     if (Bus.mute) {
                         Bus.txStatus = "Remote volume ignored (mute on; source silent)"
                     } else {
-                        val am = getSystemService(AudioManager::class.java)
                         val dir = if (cmd == CMD_VOL_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
                         am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
                         Bus.txStatus = "Remote: source volume ${am.getStreamVolume(AudioManager.STREAM_MUSIC)}/${am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}"
@@ -454,13 +443,12 @@ class SenderService : Service() {
         Bus.txPaused = false
         Bus.senderInfo = ""
         Bus.senderCommandSink = null
-        // Ordered shutdown: write CMD_SHUTDOWN, flush, give it time, then close.
+        // Pause local media (wired-unplug behavior) before teardown.
+        try { MediaControlListener.pause() } catch (_: Throwable) {}
         try {
             val s = cmdSocket; val o = cmdOut
             if (s != null && o != null && !s.isClosed) {
-                thread {
-                    try { o.write(CMD_SHUTDOWN); o.flush() } catch (_: Throwable) {}
-                }
+                thread { try { o.write(CMD_SHUTDOWN); o.flush() } catch (_: Throwable) {} }
                 try { Thread.sleep(50) } catch (_: InterruptedException) {}
             }
         } catch (_: Throwable) {}
@@ -485,6 +473,7 @@ class SenderService : Service() {
     }
 
     private fun restoreVolume() {
+        Bus.txStatus = "restoreVolume · prevVol=$prevVol mutedByUs=$mutedByUs"
         if (mutedByUs && prevVol >= 0) {
             try { getSystemService(AudioManager::class.java).setStreamVolume(AudioManager.STREAM_MUSIC, prevVol, 0) } catch (_: Throwable) {}
         }
