@@ -9,8 +9,11 @@ import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import java.io.DataInputStream
 import java.io.FileInputStream
+import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.*
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.concurrent.thread
 
@@ -101,13 +104,17 @@ class ReceiverService : Service() {
                 val s = server!!.accept()
                 s.tcpNoDelay = true
                 val d = DataInputStream(s.getInputStream().buffered(65536))
-                if (d.readInt() != MAGIC) { s.close(); continue }
+                val magic = d.readInt()
+                val rate = d.readInt()
+                val ch = d.readInt()
+                d.readInt() // cmd protocol version; network path doesn't use the carrier
+                if (magic != MAGIC) { s.close(); continue }
                 try { activeSocket?.close() } catch (_: Exception) {}
                 activeSocket = s
                 commandOut = s.getOutputStream()
                 Bus.rxStatus = "Playing from ${s.inetAddress.hostAddress}"
                 try {
-                    play(d, d.readInt(), d.readInt())
+                    play(d, rate, ch, usbCarrier = false)
                 } catch (t: Throwable) {
                     Bus.rxStatus = "Play failed: ${t.javaClass.simpleName}: ${t.message ?: "no message"}"
                 }
@@ -145,19 +152,24 @@ class ReceiverService : Service() {
             val stream = FileInputStream(it.fileDescriptor)
             val d = DataInputStream(AccStream(stream))
             Bus.rxStatus = "USB open, waiting for header…"
-            if (d.readInt() != MAGIC) {
+            val magic = d.readInt()
+            val rate = d.readInt()
+            val ch = d.readInt()
+            val ver = try { d.readInt() } catch (_: Throwable) { 0 }
+            if (magic != MAGIC) {
                 Bus.rxStatus = "USB: bad magic, not our stream"
                 return
             }
+            val carrier = ver >= CMD_PROTO_VERSION
             commandOut = java.io.FileOutputStream(it.fileDescriptor)
-            Bus.rxStatus = "Playing over USB cable"
-            try { play(d, d.readInt(), d.readInt()) } finally { commandOut = null }
+            Bus.rxStatus = "Playing over USB cable" + if (carrier) " (commands enabled)" else ""
+            try { play(d, rate, ch, usbCarrier = carrier) } finally { commandOut = null }
         }
     }
 
-    private fun avail(d: DataInputStream) = try { d.available() } catch (e: java.io.IOException) { 0 }
+    private fun avail(d: DataInputStream) = try { d.available() } catch (e: IOException) { 0 }
 
-    private fun play(d: DataInputStream, rate: Int, ch: Int) {
+    private fun play(d: DataInputStream, rate: Int, ch: Int, usbCarrier: Boolean) {
         val mask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val frame = 2 * ch
         val burst = rate / 100
@@ -174,17 +186,18 @@ class ReceiverService : Service() {
             .build()
 
         val minFrames = maxOf(min / frame, 1)
-        val lowLatency = Bus.lowLatency
-        var targetFrames = if (lowLatency) minFrames else maxOf(minFrames * 2, burst * 3)
+        var lastAppliedLowLatency = Bus.lowLatency
+        var targetFrames = if (lastAppliedLowLatency) minFrames else maxOf(minFrames * 2, burst * 3)
         if (targetFrames > t.bufferCapacityInFrames) targetFrames = t.bufferCapacityInFrames
         t.setBufferSizeInFrames(targetFrames)
 
         fun latencyMs(): Int = (t.bufferSizeInFrames.toLong() * 1000 / rate).toInt()
         fun info(drops: Int, underruns: Int): String =
             "${rate / 1000}.${(rate % 1000) / 100} kHz · $ch ch · 16-bit · buffer ${latencyMs()} ms" +
-            " · underruns $underruns · drops $drops" + if (lowLatency) " · low-latency" else ""
+            " · underruns $underruns · drops $drops" +
+            if (lastAppliedLowLatency) " · low-latency" else ""
 
-        Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms" + if (lowLatency) " · low-latency" else ""
+        Bus.rxStatus = "Playing: $rate Hz, $ch ch · buffer ${latencyMs()} ms"
         Bus.audioInfo = info(0, 0)
 
         val buf = ByteArray(chunk)
@@ -192,6 +205,7 @@ class ReceiverService : Service() {
         var goodStreak = 0
         var drops = 0
         var shrinkAfter = 500
+        var cmdsSeen = 0
         try {
             t.write(ByteArray(chunk * 2), 0, chunk * 2)
             t.play()
@@ -202,8 +216,27 @@ class ReceiverService : Service() {
                     if (n < 0) return
                     got += n
                 }
-                while (avail(d) > chunk * 20) { d.skipBytes(chunk); drops++ }
-                t.write(buf, 0, chunk)
+
+                // USB command carrier: peek the first 4 bytes of this chunk.
+                var isCommandChunk = false
+                if (usbCarrier && chunk >= 5) {
+                    val b0 = buf[0].toInt() and 0xFF
+                    val b1 = buf[1].toInt() and 0xFF
+                    val b2 = buf[2].toInt() and 0xFF
+                    val b3 = buf[3].toInt() and 0xFF
+                    if (b0 == 0x44 && b1 == 0x41 && b2 == 0x43 && b3 == 0x43) {
+                        // CMD_MAGIC (0x44414343) = 'D','A','C','C'
+                        val cmd = buf[4].toInt() and 0xFF
+                        isCommandChunk = true
+                        cmdsSeen++
+                        dispatchIncomingCommand(cmd)
+                    }
+                }
+
+                if (!isCommandChunk) {
+                    while (avail(d) > chunk * 20) { d.skipBytes(chunk); drops++ }
+                    t.write(buf, 0, chunk)
+                }
 
                 val co = commandOut
                 if (co != null) {
@@ -225,7 +258,16 @@ class ReceiverService : Service() {
                     Bus.rxStatus = "Commands unavailable on this transport ($n dropped)."
                 }
 
-                if (lowLatency) {
+                val nowLow = Bus.lowLatency
+                if (nowLow != lastAppliedLowLatency) {
+                    lastAppliedLowLatency = nowLow
+                    val newTarget = if (nowLow) minFrames else maxOf(minFrames * 2, burst * 3)
+                    t.setBufferSizeInFrames(minOf(newTarget, t.bufferCapacityInFrames))
+                    goodStreak = 0
+                    Bus.audioInfo = info(drops, lastUnder)
+                }
+
+                if (lastAppliedLowLatency) {
                     val u = t.underrunCount
                     if (u != lastUnder) {
                         lastUnder = u
@@ -259,17 +301,40 @@ class ReceiverService : Service() {
         }
     }
 
+    /** A command arrived from the sender over the USB carrier. Act on it locally. */
+    private fun dispatchIncomingCommand(cmd: Int) {
+        when (cmd) {
+            CMD_VOL_UP, CMD_VOL_DOWN -> {
+                try {
+                    val am = getSystemService(AudioManager::class.java)
+                    val dir = if (cmd == CMD_VOL_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
+                    Bus.rxStatus = "Forward volume: ${am.getStreamVolume(AudioManager.STREAM_MUSIC)}/${am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}"
+                } catch (t: Throwable) {
+                    Bus.rxStatus = "Forward volume failed: ${t.javaClass.simpleName}"
+                }
+            }
+            CMD_PLAY -> Bus.rxStatus = "Forward play → ${runCatching { MediaControlListener.play() }.getOrDefault("no controller")}"
+            CMD_PAUSE -> Bus.rxStatus = "Forward pause → ${runCatching { MediaControlListener.pause() }.getOrDefault("no controller")}"
+            CMD_NEXT -> Bus.rxStatus = "Forward next → ${runCatching { MediaControlListener.next() }.getOrDefault("no controller")}"
+            CMD_PREV -> Bus.rxStatus = "Forward prev → ${runCatching { MediaControlListener.prev() }.getOrDefault("no controller")}"
+            else -> Bus.rxStatus = "Forward unknown($cmd)"
+        }
+    }
+
     override fun onDestroy() {
         instance = null
         running = false; Bus.rxOn = false; Bus.rxStatus = "Stopped"; Bus.audioInfo = ""
-        server?.close(); disco?.close(); commandOut = null
+        try { server?.close() } catch (_: Exception) {}
+        try { disco?.close() } catch (_: Exception) {}
+        commandOut = null
         try { activeSocket?.close() } catch (_: Exception) {}
         activeSocket = null
         super.onDestroy()
     }
 }
 
-class AccStream(private val fis: java.io.FileInputStream) : java.io.InputStream() {
+class AccStream(private val fis: java.io.FileInputStream) : InputStream() {
     private val buf = ByteArray(16384)
     private var pos = 0
     private var end = 0
