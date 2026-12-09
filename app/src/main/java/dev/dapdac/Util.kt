@@ -12,6 +12,7 @@ import java.util.*
 
 const val PORT = 7345
 const val DISCO_PORT = 7346
+const val CMD_PORT = 7347
 const val MAGIC = 0x44414331
 
 const val CMD_PLAY = 0x01
@@ -30,6 +31,7 @@ object Bus {
     var rxStatus by mutableStateOf("Stopped")
     var txOn by mutableStateOf(false)
     var txStatus by mutableStateOf("Stopped")
+    var txPaused by mutableStateOf(false)
     var target by mutableStateOf("")
     var mute by mutableStateOf(true)
     var usbSel by mutableStateOf("")
@@ -54,6 +56,7 @@ object Bus {
     var senderInfo by mutableStateOf("")
 
     @Volatile var senderCommandSink: ((Int) -> Unit)? = null
+    @Volatile var lastScanMs: Long = 0L
 
     var transport by mutableStateOf(Transport.USB)
     var usb: Boolean
@@ -108,11 +111,8 @@ object Prefs {
     fun setNeverAsk(ctx: Context) { ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_NEVER_ASK, true).apply() }
 }
 
-/**
- * Writes to Documents/DACIt/DACIt-crash.txt — visible in any file manager on modern Android,
- * readable over MTP from a PC. Falls back to the app's external files dir if Documents is not writable.
- */
 fun logCrash(ctx: Context, t: Throwable) {
+    if (t is InterruptedException) return
     try {
         val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "DACIt")
         if (!dir.exists()) dir.mkdirs()
