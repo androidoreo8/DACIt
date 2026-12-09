@@ -121,17 +121,19 @@ class ReceiverService : Service() {
         fun pi(action: String, code: Int): PendingIntent = PendingIntent.getService(this, code,
             Intent(this, ReceiverService::class.java).setAction(action),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        
         val toggleText = if (Bus.rxMediaPaused) "▶" else "⏸"
-        val toggleIcon = if (Bus.rxMediaPaused) R.drawable.ic_notif_toggle else R.drawable.ic_notif_toggle
+        val toggleIcon = if (Bus.rxMediaPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
+        
         val builder = NotificationCompat.Builder(this, "dac")
             .setContentTitle("DACIt receiver")
             .setContentText(if (Bus.rxMediaPaused) "Source paused" else Bus.rxStatus)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .addAction(R.drawable.ic_notif_prev, "◀", pi(ACTION_PREV, 11))
+            .addAction(android.R.drawable.ic_media_previous, "◀", pi(ACTION_PREV, 11))
             .addAction(toggleIcon, toggleText, pi(ACTION_TOGGLE, 12))
-            .addAction(R.drawable.ic_notif_next, "▶", pi(ACTION_NEXT, 14))
-            .addAction(R.drawable.ic_notif_end, "✕", pi(ACTION_END, 15))
+            .addAction(android.R.drawable.ic_media_next, "▶", pi(ACTION_NEXT, 14))
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "✕", pi(ACTION_END, 15))
             .setOngoing(true)
         try {
             getSystemService(NotificationManager::class.java).notify(2, builder.build())
