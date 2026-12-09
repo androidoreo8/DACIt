@@ -1,3 +1,5 @@
+![AI-assisted](https://img.shields.io/badge/AI--assisted-Claude%20Sonnet%205.5%20%2B%20DeepSeek-blueviolet)
+
 # DACIt
 
 Turn an Android DAP (digital audio player) or another Android device into a USB and wireless DAC replacement for another Android device.
