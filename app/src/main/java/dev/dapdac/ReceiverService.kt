@@ -141,9 +141,6 @@ class ReceiverService : Service() {
             .addAction(android.R.drawable.ic_media_next, null, pi(ACTION_NEXT, 14))
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, null, pi(ACTION_END, 15))
             .setOngoing(true)
-            .setStyle(NotificationCompat.MediaStyle()
-                .setMediaSession(mediaSession?.sessionToken)
-                .setShowActionsInCompactView(0, 1, 2))
         try {
             getSystemService(NotificationManager::class.java).notify(2, builder.build())
         } catch (_: Throwable) {}
