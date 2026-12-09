@@ -92,6 +92,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    fun savedTab(): Int = getSharedPreferences("dacit", MODE_PRIVATE).getInt("last_tab", 0)
+    fun saveTab(i: Int) { getSharedPreferences("dacit", MODE_PRIVATE).edit().putInt("last_tab", i).apply() }
+
     private fun requestMissingPermissions() {
         if (isRequestingPermission) return
         val wanted = mutableListOf<String>()
@@ -123,10 +126,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onNewIntent(i: Intent) { super.onNewIntent(i); handle(i) }
-
     override fun onStart() { super.onStart(); physicalMediaSession?.isActive = true }
     override fun onStop() { physicalMediaSession?.isActive = false; super.onStop() }
-    override fun onDestroy() { physicalMediaSession?.release(); physicalMediaSession = null; super.onDestroy() }
+    override fun onDestroy() { try { physicalMediaSession?.release() } catch (_: Throwable) {}; physicalMediaSession = null; super.onDestroy() }
 
     private fun initPhysicalMediaSession() {
         if (physicalMediaSession != null) return
@@ -193,7 +195,7 @@ class MainActivity : ComponentActivity() {
                 else -> -1
             }
             if (cmd != -1) {
-                sendMediaCommand(cmd)   // now goes through SenderService's socket
+                sendMediaCommand(cmd)
                 return true
             }
         }
@@ -212,10 +214,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun checkExistingAccessory() {
-        val um = getSystemService(UsbManager::class.java)
-        um.accessoryList?.firstOrNull()?.let { acc ->
-            startForegroundService(Intent(this, ReceiverService::class.java).putExtra("acc", acc))
-        }
+        try {
+            val um = getSystemService(UsbManager::class.java)
+            um.accessoryList?.firstOrNull()?.let { acc ->
+                startForegroundService(Intent(this, ReceiverService::class.java).putExtra("acc", acc))
+            }
+        } catch (_: Throwable) {}
     }
 
     fun scan() = Discovery.scan(this) { n, ip ->
@@ -226,12 +230,14 @@ class MainActivity : ComponentActivity() {
     }
 
     fun refreshUsb() {
-        val l = getSystemService(UsbManager::class.java).deviceList.values.map {
-            val name = try { it.productName } catch (e: SecurityException) { null }
-            it.deviceName to (name ?: "USB device %04x:%04x".format(it.vendorId, it.productId))
-        }
-        Bus.usbDevs.clear(); Bus.usbDevs.addAll(l)
-        if (l.none { it.first == Bus.usbSel }) Bus.usbSel = l.firstOrNull()?.first ?: ""
+        try {
+            val l = getSystemService(UsbManager::class.java).deviceList.values.map {
+                val name = try { it.productName } catch (e: SecurityException) { null }
+                it.deviceName to (name ?: "USB device %04x:%04x".format(it.vendorId, it.productId))
+            }
+            Bus.usbDevs.clear(); Bus.usbDevs.addAll(l)
+            if (l.none { it.first == Bus.usbSel }) Bus.usbSel = l.firstOrNull()?.first ?: ""
+        } catch (_: Throwable) {}
     }
 
     private fun launchProjection() =
@@ -262,11 +268,6 @@ class MainActivity : ComponentActivity() {
     }
     fun stopDirectListen() = WifiDirectHelper.stopListen()
 
-    /**
-     * Commands go to different places depending on which side this device is on:
-     *  - sender (txOn): through SenderService's live socket to the DAP
-     *  - receiver (rxOn): into ReceiverService's queue (drained by play())
-     */
     fun sendMediaCommand(cmd: Int) {
         if (Bus.txOn) {
             val sink = Bus.senderCommandSink
@@ -302,6 +303,7 @@ class MainActivity : ComponentActivity() {
         if (Bus.txOn) {
             Bus.txOn = false; Bus.txStatus = "Stopped"
             Bus.senderCommandSink = null
+            Bus.senderInfo = ""
             stopService(Intent(this, SenderService::class.java))
         } else startStream()
     }
@@ -347,6 +349,8 @@ fun humanize(status: String): String {
         status.startsWith("Waiting for the DAP's listener") -> status
         status.startsWith("Receiver key") -> status
         status.startsWith("Sent CMD_") -> status
+        status.startsWith("Command queued") -> status
+        status.startsWith("Forward ") -> status
         status.startsWith("No command channel") -> status
         status.contains("SocketException") || status.contains("Broken pipe") ->
             "Connection lost. Check the cable or Wi-Fi, then tap Start streaming again."
@@ -363,7 +367,8 @@ fun humanize(status: String): String {
 }
 
 @Composable fun App(act: MainActivity) {
-    var role by remember { mutableIntStateOf(0) }
+    var role by remember { mutableIntStateOf(act.savedTab()) }
+    LaunchedEffect(role) { act.saveTab(role) }
     MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF8AA4FF), background = Color(0xFF0E1116),
         surface = Color(0xFF0E1116), surfaceVariant = Color(0xFF1A1F29))) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -393,13 +398,13 @@ fun humanize(status: String): String {
     }
 }
 
-@Composable fun AudioInfoCard() = Card(Modifier.fillMaxWidth()) {
+@Composable fun AudioInfoCard(title: String = "Audio info", info: String) = Card(Modifier.fillMaxWidth()) {
     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("Audio info", style = MaterialTheme.typography.titleSmall)
+        Text(title, style = MaterialTheme.typography.titleSmall)
         Text(
-            Bus.audioInfo.ifBlank { "Not playing" },
+            info.ifBlank { "Not playing" },
             style = MaterialTheme.typography.bodyMedium,
-            color = if (Bus.audioInfo.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+            color = if (info.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
         )
     }
 }
@@ -416,7 +421,7 @@ fun humanize(status: String): String {
 @Composable fun ReceiverScreen(act: MainActivity) {
     val acc = act.packageManager.hasSystemFeature("android.hardware.usb.accessory")
     StatusCard("Receiver status", Bus.rxStatus)
-    AudioInfoCard()
+    AudioInfoCard("Playback telemetry", Bus.audioInfo)
 
     Text(
         "USB cable: plug into the source phone and start streaming there.\n" +
@@ -469,15 +474,6 @@ fun humanize(status: String): String {
         }
     }
 
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text("Low latency mode", style = MaterialTheme.typography.titleMedium)
-            Text("Smaller audio buffer, less delay, more risk of dropouts on weak links",
-                style = MaterialTheme.typography.bodySmall)
-        }
-        Switch(Bus.lowLatency, { Bus.lowLatency = it })
-    }
-
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Media controls", style = MaterialTheme.typography.titleSmall)
@@ -500,6 +496,7 @@ fun humanize(status: String): String {
 @Composable fun SenderScreen(act: MainActivity) {
     LaunchedEffect(Unit) { act.scan(); act.refreshUsb() }
     StatusCard("Sender status", Bus.txStatus)
+    AudioInfoCard("Capture telemetry", Bus.senderInfo)
 
     if (!act.isNotificationGranted()) {
         Card(Modifier.fillMaxWidth()) {
@@ -554,14 +551,22 @@ fun humanize(status: String): String {
 
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Audio quality", style = MaterialTheme.typography.titleMedium)
-            Text("Lower = less bandwidth on weak Wi-Fi. Takes effect on the next Start.",
+            Text("Audio", style = MaterialTheme.typography.titleMedium)
+            Text("Applies on the next Start. Lower = less bandwidth on weak Wi-Fi.",
                 style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(Bus.sampleRate == 48000, { Bus.sampleRate = 48000 }, label = { Text("High · 48k") })
                 FilterChip(Bus.sampleRate == 32000, { Bus.sampleRate = 32000 }, label = { Text("Med · 32k") })
                 FilterChip(Bus.sampleRate == 24000, { Bus.sampleRate = 24000 }, label = { Text("Low · 24k") })
                 FilterChip(Bus.sampleRate == 16000, { Bus.sampleRate = 16000 }, label = { Text("V.low · 16k") })
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Low latency mode", style = MaterialTheme.typography.titleMedium)
+                    Text("Smaller buffer on the DAP. Applies live, no reconnect.",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(Bus.lowLatency, { Bus.lowLatency = it })
             }
         }
     }
@@ -576,7 +581,8 @@ fun humanize(status: String): String {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Remap volume/media buttons", style = MaterialTheme.typography.titleMedium)
-            Text("While streaming, your phone's volume and media keys act on the DAP instead of locally",
+            Text("While streaming, your phone's volume and media keys act on the DAP instead of locally" +
+                if (Bus.transport == Transport.USB) " (USB: 10 ms gap per command)" else "",
                 style = MaterialTheme.typography.bodySmall)
         }
         Switch(Bus.remapButtons, { Bus.remapButtons = it })
@@ -622,21 +628,26 @@ fun QrDialog(ssid: String, pass: String, onClose: () -> Unit) {
 @Composable
 fun NotificationAccessDialog(onDismiss: () -> Unit, onOpenAppInfo: () -> Unit, onOpenSettings: () -> Unit, onNeverAskAgain: () -> Unit) {
     Dialog(onDismissRequest = onDismiss) {
-        Card { Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Enable notification access", style = MaterialTheme.typography.titleMedium)
-            Text("DACIt needs Notification Access to control playback and reliably mute the source phone. " +
-                "Because DACIt was sideloaded (not installed from Google Play), Android 13+ requires you to allow restricted settings first.",
-                style = MaterialTheme.typography.bodyMedium)
-            Text("Step 1: Tap 'Open app info' below, then tap the three-dot menu (⋮) in the top-right and choose 'Allow restricted settings'.\n" +
-                "Step 2: Come back and tap 'Open notification access', then enable DACIt.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(onDismiss, Modifier.weight(1f)) { Text("Later") }
-                OutlinedButton(onOpenAppInfo, Modifier.weight(1f)) { Text("Open app info") }
+        Card {
+            Column(
+                Modifier.padding(20.dp).heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Enable notification access", style = MaterialTheme.typography.titleMedium)
+                Text("DACIt needs Notification Access to control playback and reliably mute the source phone. " +
+                    "Because DACIt was sideloaded (not installed from Google Play), Android 13+ requires you to allow restricted settings first.",
+                    style = MaterialTheme.typography.bodyMedium)
+                Text("Step 1: Tap 'Open app info' below, then tap the three-dot menu (⋮) in the top-right and choose 'Allow restricted settings'.\n" +
+                    "Step 2: Come back and tap 'Open notification access', then enable DACIt.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onDismiss, Modifier.weight(1f)) { Text("Later") }
+                    OutlinedButton(onOpenAppInfo, Modifier.weight(1f)) { Text("Open app info") }
+                }
+                Button(onOpenSettings, Modifier.fillMaxWidth()) { Text("Open notification access") }
+                TextButton(onNeverAskAgain, Modifier.fillMaxWidth()) { Text("Don't ask again") }
             }
-            Button(onOpenSettings, Modifier.fillMaxWidth()) { Text("Open notification access") }
-            TextButton(onNeverAskAgain, Modifier.fillMaxWidth()) { Text("Don't ask again") }
-        } }
+        }
     }
 }
 
