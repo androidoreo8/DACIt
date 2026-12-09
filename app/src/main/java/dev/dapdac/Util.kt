@@ -34,7 +34,7 @@ object Bus {
     var txOn by mutableStateOf(false)
     var txStatus by mutableStateOf("Stopped")
     var txPaused by mutableStateOf(false)
-    var rxPaused by mutableStateOf(false)
+    var rxMediaPaused by mutableStateOf(false)
     var target by mutableStateOf("")
     var mute by mutableStateOf(true)
     var usbSel by mutableStateOf("")
@@ -59,7 +59,6 @@ object Bus {
     var senderInfo by mutableStateOf("")
 
     @Volatile var senderCommandSink: ((Int) -> Unit)? = null
-    @Volatile var receiverCommandSink: ((Int) -> Unit)? = null
     @Volatile var lastScanMs: Long = 0L
 
     var transport by mutableStateOf(Transport.USB)
