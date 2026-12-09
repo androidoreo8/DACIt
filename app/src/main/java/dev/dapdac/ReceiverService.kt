@@ -1,7 +1,5 @@
 package dev.dapdac
 
-import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -28,9 +26,9 @@ class ReceiverService : Service() {
         var instance: ReceiverService? = null
         private val commandQueue = ConcurrentLinkedQueue<Int>()
         fun sendCommandStatic(cmd: Int) { commandQueue.offer(cmd) }
+        const val ACTION_PREV = "dev.dapdac.RX_PREV"
         const val ACTION_TOGGLE = "dev.dapdac.RX_TOGGLE"
         const val ACTION_NEXT = "dev.dapdac.RX_NEXT"
-        const val ACTION_PREV = "dev.dapdac.RX_PREV"
         const val ACTION_END = "dev.dapdac.RX_END"
     }
 
@@ -50,24 +48,15 @@ class ReceiverService : Service() {
         instance = this
         mediaSession = MediaSession(this, "DACItRx").apply {
             setCallback(object : MediaSession.Callback() {
-                override fun onPlay() { sendStreamOpcode(CMD_RESUME_STREAM); Bus.rxPaused = false }
-                override fun onPause() { sendStreamOpcode(CMD_PAUSE_STREAM); Bus.rxPaused = true }
+                override fun onPlay() { forwardCommand(CMD_PLAY); Bus.rxMediaPaused = false; updateNotification() }
+                override fun onPause() { forwardCommand(CMD_PAUSE); Bus.rxMediaPaused = true; updateNotification() }
                 override fun onSkipToNext() { forwardCommand(CMD_NEXT) }
                 override fun onSkipToPrevious() { forwardCommand(CMD_PREV) }
-                override fun onStop() { stopSelf() }
             })
             isActive = true
         }
     }
     override fun onBind(i: Intent?) = null
-
-    private fun sendStreamOpcode(cmd: Int) {
-        try {
-            val co = commandOut ?: return
-            co.write(cmd); co.flush()
-        } catch (_: Throwable) {}
-        updateNotification()
-    }
 
     private fun forwardCommand(cmd: Int) {
         try {
@@ -76,19 +65,21 @@ class ReceiverService : Service() {
         } catch (_: Throwable) {}
     }
 
+    private fun toggleMedia() {
+        if (Bus.rxMediaPaused) { forwardCommand(CMD_PLAY); Bus.rxMediaPaused = false }
+        else { forwardCommand(CMD_PAUSE); Bus.rxMediaPaused = true }
+        updateNotification()
+    }
+
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
         try {
             getSystemService(NotificationManager::class.java)
-                .createNotificationChannel(NotificationChannel("dac", "DACIt", NotificationManager.IMPORTANCE_LOW))
+                .createNotificationChannel(android.app.NotificationChannel("dac", "DACIt", NotificationManager.IMPORTANCE_LOW))
             goForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK, "Receiver running")
             updateNotification()
 
             when (i?.action) {
-                ACTION_TOGGLE -> {
-                    if (Bus.rxPaused) { sendStreamOpcode(CMD_RESUME_STREAM); Bus.rxPaused = false }
-                    else { sendStreamOpcode(CMD_PAUSE_STREAM); Bus.rxPaused = true }
-                    return START_STICKY
-                }
+                ACTION_TOGGLE -> { toggleMedia(); return START_STICKY }
                 ACTION_NEXT -> { forwardCommand(CMD_NEXT); return START_STICKY }
                 ACTION_PREV -> { forwardCommand(CMD_PREV); return START_STICKY }
                 ACTION_END -> { stopSelf(); return START_STICKY }
@@ -130,16 +121,17 @@ class ReceiverService : Service() {
         fun pi(action: String, code: Int): PendingIntent = PendingIntent.getService(this, code,
             Intent(this, ReceiverService::class.java).setAction(action),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val toggleIcon = if (Bus.rxPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
+        val toggleText = if (Bus.rxMediaPaused) "▶" else "⏸"
+        val toggleIcon = if (Bus.rxMediaPaused) R.drawable.ic_notif_toggle else R.drawable.ic_notif_toggle
         val builder = NotificationCompat.Builder(this, "dac")
             .setContentTitle("DACIt receiver")
-            .setContentText(if (Bus.rxPaused) "Stream paused" else Bus.rxStatus)
+            .setContentText(if (Bus.rxMediaPaused) "Source paused" else Bus.rxStatus)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .addAction(android.R.drawable.ic_media_previous, null, pi(ACTION_PREV, 11))
-            .addAction(toggleIcon, null, pi(ACTION_TOGGLE, 12))
-            .addAction(android.R.drawable.ic_media_next, null, pi(ACTION_NEXT, 14))
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, null, pi(ACTION_END, 15))
+            .addAction(R.drawable.ic_notif_prev, "◀", pi(ACTION_PREV, 11))
+            .addAction(toggleIcon, toggleText, pi(ACTION_TOGGLE, 12))
+            .addAction(R.drawable.ic_notif_next, "▶", pi(ACTION_NEXT, 14))
+            .addAction(R.drawable.ic_notif_end, "✕", pi(ACTION_END, 15))
             .setOngoing(true)
         try {
             getSystemService(NotificationManager::class.java).notify(2, builder.build())
@@ -246,7 +238,6 @@ class ReceiverService : Service() {
                 updateNotification()
                 try { play(d, rate, ch) } catch (t: Throwable) { logCrash(this, t); Bus.rxStatus = "Play failed: ${t.javaClass.simpleName}: ${t.message}" }
                 Bus.rxOn = false
-                Bus.rxPaused = false
                 Bus.rxStatus = "Sender stopped"
                 Bus.audioInfo = ""
                 updateNotification()
@@ -296,7 +287,6 @@ class ReceiverService : Service() {
     private fun avail(d: DataInputStream) = try { d.available() } catch (e: IOException) { 0 }
 
     private fun play(d: DataInputStream, rate: Int, ch: Int) {
-        Bus.txStatus = Bus.txStatus // no-op
         Bus.rxStatus = "play start · rate=$rate ch=$ch"
         val am = getSystemService(AudioManager::class.java)
         val mask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
@@ -415,7 +405,7 @@ class ReceiverService : Service() {
         destroying = true
         try {
             instance = null
-            running = false; Bus.rxOn = false; Bus.rxPaused = false; Bus.rxStatus = "Stopped"; Bus.audioInfo = ""
+            running = false; Bus.rxOn = false; Bus.rxMediaPaused = false; Bus.rxStatus = "Stopped"; Bus.audioInfo = ""
             try {
                 val co = commandOut
                 if (co != null) {
