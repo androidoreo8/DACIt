@@ -132,7 +132,7 @@ class SenderService : Service() {
 
     private fun createChannel() {
         getSystemService(NotificationManager::class.java)
-            .createNotificationChannel(NotificationChannel("dac", "DACIt", NotificationManager.IMPORTANCE_LOW))
+            .createNotificationChannel(android.app.NotificationChannel("dac", "DACIt", NotificationManager.IMPORTANCE_LOW))
     }
 
     private fun updateNotification() {
