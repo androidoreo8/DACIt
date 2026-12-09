@@ -15,6 +15,7 @@ import java.io.OutputStream
 import java.net.*
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.concurrent.thread
+import kotlin.math.roundToInt
 
 class ReceiverService : Service() {
     companion object {
@@ -24,11 +25,11 @@ class ReceiverService : Service() {
     }
 
     @Volatile private var running = false
+    @Volatile private var destroying = false
     private var server: ServerSocket? = null
     private var disco: DatagramSocket? = null
     @Volatile private var commandOut: OutputStream? = null
     private var activeSocket: Socket? = null
-    @Volatile private var activeCmdReader: Thread? = null
 
     override fun onCreate() { super.onCreate(); instance = this }
     override fun onBind(i: Intent?) = null
@@ -103,23 +104,6 @@ class ReceiverService : Service() {
                 try { activeSocket?.close() } catch (_: Exception) {}
                 activeSocket = s
                 commandOut = s.getOutputStream()
-                // Sender→DAP is direct bytes on the same socket; watch for CMD_SHUTDOWN.
-                activeCmdReader = thread(name = "rx-cmd-watch") {
-                    try {
-                        val inp = s.getInputStream()
-                        val one = ByteArray(1)
-                        while (running) {
-                            val n = inp.read(one)
-                            if (n < 0) break
-                            if ((one[0].toInt() and 0xFF) == CMD_SHUTDOWN) {
-                                Bus.rxStatus = "Sender stopped. Stopping."
-                                running = false
-                                stopSelf()
-                                break
-                            }
-                        }
-                    } catch (_: Throwable) {}
-                }
                 Bus.rxStatus = "Playing from ${s.inetAddress.hostAddress}"
                 try { play(d, rate, ch) } catch (t: Throwable) { logCrash(this, t); Bus.rxStatus = "Play failed: ${t.javaClass.simpleName}: ${t.message}" }
             } catch (e: Exception) { if (!running) break }
@@ -167,11 +151,27 @@ class ReceiverService : Service() {
     private fun avail(d: DataInputStream) = try { d.available() } catch (e: IOException) { 0 }
 
     private fun play(d: DataInputStream, rate: Int, ch: Int) {
+        val am = getSystemService(AudioManager::class.java)
         val mask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val frame = 2 * ch
         val burst = rate / 100
         val chunk = burst * frame
         val min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
+
+        // Lower the DAP's media volume to ~10% of max so the stream doesn't blast.
+        try {
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val target = maxOf(1, (max * 0.10f).roundToInt())
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+        } catch (t: Throwable) { logCrash(this, t) }
+
+        // Request focus: pauses whatever local player was playing on the DAP.
+        var focusOk = false
+        try {
+            @Suppress("DEPRECATION")
+            val r = am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            focusOk = r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } catch (t: Throwable) { logCrash(this, t) }
 
         val t = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
@@ -256,10 +256,18 @@ class ReceiverService : Service() {
                 }
             }
         } catch (e: java.io.EOFException) {
-        } finally { Bus.audioInfo = ""; try { t.stop(); t.release() } catch (_: Throwable) {} }
+        } finally {
+            Bus.audioInfo = ""
+            try { t.stop(); t.release() } catch (_: Throwable) {}
+            // Pause whatever's playing locally (mimic wired-unplug), then release focus.
+            try { MediaControlListener.pause() } catch (_: Throwable) {}
+            if (focusOk) { try { am.abandonAudioFocus(null) } catch (_: Throwable) {} }
+        }
     }
 
     override fun onDestroy() {
+        if (destroying) { try { super.onDestroy() } catch (_: Throwable) {}; return }
+        destroying = true
         try {
             instance = null
             running = false; Bus.rxOn = false; Bus.rxStatus = "Stopped"; Bus.audioInfo = ""
@@ -267,8 +275,6 @@ class ReceiverService : Service() {
                 val co = commandOut
                 if (co != null) { co.write(CMD_SHUTDOWN); co.flush() }
             } catch (_: Throwable) {}
-            try { activeCmdReader?.interrupt() } catch (_: Throwable) {}
-            activeCmdReader = null
             try { server?.close() } catch (_: Exception) {}
             try { disco?.close() } catch (_: Exception) {}
             commandOut = null
