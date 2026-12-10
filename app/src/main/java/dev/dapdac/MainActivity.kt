@@ -197,6 +197,76 @@ class MainActivity : ComponentActivity() {
         return if (handleKey(event.keyCode)) true else super.dispatchKeyEvent(event)
     }
 
+    /**
+     * Key routing:
+     *   - If this device is acting as a RECEIVER (rxOn) and rxRemap != Off, forward keys to the sender.
+     *   - Else if this device is acting as a SENDER (txOn) and remapButtons is on, forward keys to the DAP.
+     *   - Otherwise let the key behave normally.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
+        val code = event.keyCode
+
+        // ---------- Receiver (DAP) side ----------
+        if (Bus.rxOn && Bus.rxRemap != RemapMode.Off) {
+            val isVolume = code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN
+            val isMedia = code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+                    code == KeyEvent.KEYCODE_MEDIA_PLAY ||
+                    code == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+                    code == KeyEvent.KEYCODE_MEDIA_NEXT ||
+                    code == KeyEvent.KEYCODE_MEDIA_PREVIOUS ||
+                    code == KeyEvent.KEYCODE_HEADSETHOOK
+
+            val allowed = when (Bus.rxRemap) {
+                RemapMode.MediaOnly -> isMedia
+                RemapMode.All -> isMedia || isVolume
+                RemapMode.Off -> false
+            }
+            if (allowed) {
+                val cmd = when (code) {
+                    KeyEvent.KEYCODE_VOLUME_UP -> CMD_VOL_UP
+                    KeyEvent.KEYCODE_VOLUME_DOWN -> CMD_VOL_DOWN
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> {
+                        if (isPlaying) { isPlaying = false; CMD_PAUSE } else { isPlaying = true; CMD_PLAY }
+                    }
+                    KeyEvent.KEYCODE_MEDIA_PLAY -> { isPlaying = true; CMD_PLAY }
+                    KeyEvent.KEYCODE_MEDIA_PAUSE -> { isPlaying = false; CMD_PAUSE }
+                    KeyEvent.KEYCODE_MEDIA_NEXT -> CMD_NEXT
+                    KeyEvent.KEYCODE_MEDIA_PREVIOUS -> CMD_PREV
+                    else -> -1
+                }
+                if (cmd != -1) {
+                    ReceiverService.sendCommandStatic(cmd)
+                    Bus.rxStatus = "Receiver key → CMD_$cmd sent"
+                    return true // consumed
+                }
+            }
+        }
+
+        // ---------- Sender side (kept as-is from previous build; Build B will fix it) ----------
+        if (Bus.txOn && Bus.remapButtons) {
+            val cmd = when (code) {
+                KeyEvent.KEYCODE_VOLUME_UP -> CMD_VOL_UP
+                KeyEvent.KEYCODE_VOLUME_DOWN -> CMD_VOL_DOWN
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> {
+                    if (isPlaying) { isPlaying = false; CMD_PAUSE } else { isPlaying = true; CMD_PLAY }
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY -> { isPlaying = true; CMD_PLAY }
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> { isPlaying = false; CMD_PAUSE }
+                KeyEvent.KEYCODE_MEDIA_NEXT -> CMD_NEXT
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> CMD_PREV
+                else -> -1
+            }
+            if (cmd != -1) {
+                sendMediaCommand(cmd)
+                Bus.txStatus = "Sent CMD_$cmd → DAP"
+                return true
+            }
+        }
+
+        return super.dispatchKeyEvent(event)
+    }
+
     private fun handle(i: Intent?) {
         if (i?.action != UsbManager.ACTION_USB_ACCESSORY_ATTACHED) return
         val acc = i.getParcelableExtra<UsbAccessory>(UsbManager.EXTRA_ACCESSORY) ?: return
@@ -448,6 +518,26 @@ fun humanize(status: String): String {
                     OutlinedButton({ act.openQr() }, Modifier.weight(1f)) { Text("Show QR") }
                     OutlinedButton({ act.copyHotspotInfo() }, Modifier.weight(1f)) { Text("Copy info") }
                 }
+            }
+        }
+    }
+
+    // --- Remap card (new in Build A) ---
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Remap DAP buttons", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "When on, this DAP's physical buttons act on the source phone instead of locally. " +
+                "Only active while the app is in front.",
+                style = MaterialTheme.typography.bodySmall
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(Bus.rxRemap == RemapMode.Off,
+                    { Bus.rxRemap = RemapMode.Off }, label = { Text("Off") })
+                FilterChip(Bus.rxRemap == RemapMode.MediaOnly,
+                    { Bus.rxRemap = RemapMode.MediaOnly }, label = { Text("Media only") })
+                FilterChip(Bus.rxRemap == RemapMode.All,
+                    { Bus.rxRemap = RemapMode.All }, label = { Text("Media + volume") })
             }
         }
     }
