@@ -1,3 +1,5 @@
+![AI-assisted](https://img.shields.io/badge/AI--assisted-Claude%20Sonnet%205.5%20%2B%20DeepSeek-blueviolet)
+
 # DACIt
 
 Turn an Android DAP (digital audio player) or another Android device into a USB and wireless DAC replacement for another Android device.
@@ -50,7 +52,7 @@ Works over USB cable, shared Wi-Fi network, USB tethering, Wi-Fi Direct (unteste
 
 The DAP's **Media controls** card has transport buttons (⏮ ▶ ⏸ ⏭) and volume buttons (🔊− 🔊+).
 
-- **Transport buttons** require **Notification Access** on the source phone. They control whatever media app is playing (Spotify, Poweramp, YouTube Music, etc.) via the notification listener. Media controls are **network-only** — USB mode has no command channel.
+- **Transport buttons** require **Notification Access** on the source phone. They control whatever media app is playing (Spotify, Poweramp, YouTube Music, etc.) via the notification listener. Media controls work over every transport (USB uses the cable's return endpoint).
 - **Volume buttons** adjust the source phone's media volume directly. This works over any transport.
 - The DAP's **physical media buttons** are also wired to the transport commands via a `MediaSession`. They work when DACIt is in the foreground.
 
@@ -75,7 +77,7 @@ On first launch, DACIt shows a notification access dialog. Because the app was s
 
 ## Build
 
-CI builds a debug APK on every push and uploads `DACIt0.4.apk.zip` as an artifact. To build locally, run `gradle assembleDebug` from the project root. The APK lands at `app/build/outputs/apk/debug/app-debug.apk`.
+CI builds a debug APK on every push and uploads `DACIt0.4.6.apk.zip` as an artifact. To build locally, run `gradle assembleDebug` from the project root. The APK lands at `app/build/outputs/apk/debug/app-debug.apk`.
 
 ## Roadmap
 

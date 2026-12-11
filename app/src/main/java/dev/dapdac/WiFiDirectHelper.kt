@@ -2,10 +2,6 @@ package dev.dapdac
 
 import android.annotation.SuppressLint
 import android.content.*
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
-import android.net.wifi.WifiNetworkSpecifier
 import android.net.wifi.p2p.*
 import android.os.Looper
 import kotlin.concurrent.thread
@@ -13,11 +9,8 @@ import kotlin.concurrent.thread
 object WifiDirectHelper {
     private var manager: WifiP2pManager? = null
     private var channel: WifiP2pManager.Channel? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var discoveryReceiver: BroadcastReceiver? = null
     private var discoveryContext: Context? = null
-    private var groupReceiver: BroadcastReceiver? = null
-    private var groupContext: Context? = null
 
     fun init(ctx: Context) {
         if (manager == null) {
@@ -33,11 +26,16 @@ object WifiDirectHelper {
         val c = channel ?: return
 
         stopListenInternal(ctx)
+        Bus.directOn = true
 
-        m.discoverPeers(c, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() { Bus.rxStatus = "Wi-Fi Direct: discovering…" }
-            override fun onFailure(reason: Int) { Bus.rxStatus = "Wi-Fi Direct discovery failed: $reason" }
-        })
+        Bus.rxStatus = "Wi-Fi Direct: preparing listener…"
+        thread {
+            Thread.sleep(400)
+            m.discoverPeers(c, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() { Bus.rxStatus = "Wi-Fi Direct: discovering…" }
+                override fun onFailure(reason: Int) { Bus.rxStatus = "Wi-Fi Direct discovery failed: $reason" }
+            })
+        }
 
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
@@ -58,6 +56,7 @@ object WifiDirectHelper {
 
     @SuppressLint("MissingPermission")
     fun stopListen() {
+        Bus.directOn = false
         stopListenInternal(null)
     }
 
@@ -90,9 +89,12 @@ object WifiDirectHelper {
                 thread {
                     Thread.sleep(2000)
                     m.requestPeers(c) { peerList ->
-                        val dap = peerList?.deviceList?.firstOrNull()
+                        val dap = peerList?.deviceList?.let { l -> l.firstOrNull { it.status == WifiP2pDevice.AVAILABLE } ?: l.firstOrNull() }
                         if (dap == null) { Bus.txStatus = "Wi-Fi Direct: no peers found"; return@requestPeers }
-                        val config = WifiP2pConfig().apply { deviceAddress = dap.deviceAddress }
+                        Bus.txStatus = "Wi-Fi Direct: asking ${dap.deviceName} to connect. Accept the prompt on the DAP."
+                        // groupOwnerIntent = 15 means "I do NOT want to be group owner" — the DAP wins and
+                        // becomes group owner, so we get its IP as groupOwnerAddress.
+                        val config = WifiP2pConfig().apply { deviceAddress = dap.deviceAddress; groupOwnerIntent = 15 }
                         m.connect(c, config, object : WifiP2pManager.ActionListener {
                             override fun onSuccess() {
                                 Bus.txStatus = "Wi-Fi Direct: connecting…"
@@ -108,53 +110,26 @@ object WifiDirectHelper {
     }
 
     private fun waitForGroup(ctx: Context, m: WifiP2pManager, c: WifiP2pManager.Channel, onConnected: (String) -> Unit) {
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context, intent: Intent) {
-                if (intent.action != WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION) return
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        thread {
+            repeat(60) {
+                if (done.get()) return@thread
+                Thread.sleep(750)
                 m.requestConnectionInfo(c) { info ->
-                    if (info.groupFormed && !info.isGroupOwner) {
+                    if (!info.groupFormed || done.get()) return@requestConnectionInfo
+                    if (info.isGroupOwner) {
+                        Bus.txStatus = "Wi-Fi Direct: roles reversed (this phone became group owner). Tap Stop, then try again."
+                    } else {
                         val ip = info.groupOwnerAddress?.hostAddress
-                        if (ip != null) {
-                            ctx.unregisterReceiver(this)
-                            groupReceiver = null
-                            groupContext = null
+                        if (ip != null && done.compareAndSet(false, true)) {
                             Bus.txStatus = "Wi-Fi Direct: connected to $ip"
                             Bus.directHost = ip
-                            forceNetworkUse(ctx, info.groupOwnerAddress)
                             onConnected(ip)
                         }
                     }
                 }
             }
-        }
-        groupReceiver = receiver
-        groupContext = ctx.applicationContext
-        ctx.registerReceiver(receiver, IntentFilter(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION))
-    }
-
-    private fun forceNetworkUse(ctx: Context, groupOwner: java.net.InetAddress) {
-        try {
-            val specifier = WifiNetworkSpecifier.Builder()
-                .setSsidPattern(android.os.PatternMatcher("DIRECT-", android.os.PatternMatcher.PATTERN_PREFIX))
-                .build()
-            val request = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .setNetworkSpecifier(specifier)
-                .build()
-            val cm = ctx.getSystemService(ConnectivityManager::class.java)
-            val callback = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: android.net.Network) {
-                    Bus.txStatus = "Wi-Fi Direct: network bound"
-                }
-                override fun onUnavailable() {
-                    Bus.txStatus = "Wi-Fi Direct: network bind failed"
-                }
-            }
-            networkCallback = callback
-            cm.requestNetwork(request, callback, 10_000)
-        } catch (e: Exception) {
-            Bus.txStatus = "Wi-Fi Direct: bind skipped (${e.message})"
+            if (!done.get()) Bus.txStatus = "Wi-Fi Direct: timed out. Did the DAP show an invitation prompt?"
         }
     }
 }

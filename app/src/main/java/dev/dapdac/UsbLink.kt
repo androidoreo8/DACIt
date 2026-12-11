@@ -80,12 +80,17 @@ object UsbLink {
                 Bus.txStatus = "claimInterface $i failed"
                 continue
             }
+            var outEp: UsbEndpoint? = null
+            var inEp: UsbEndpoint? = null
             for (j in 0 until itf.endpointCount) {
                 val e = itf.getEndpoint(j)
-                if (e.type == UsbConstants.USB_ENDPOINT_XFER_BULK && e.direction == UsbConstants.USB_DIR_OUT) {
-                    Bus.txStatus = "Using itf $i ep $j (max packet ${e.maxPacketSize})"
-                    return UsbOut(c, e)
-                }
+                if (e.type != UsbConstants.USB_ENDPOINT_XFER_BULK) continue
+                if (e.direction == UsbConstants.USB_DIR_OUT) { if (outEp == null) outEp = e }
+                else if (inEp == null) inEp = e
+            }
+            if (outEp != null) {
+                Bus.txStatus = "Using itf $i (max packet ${outEp.maxPacketSize}, return channel ${if (inEp != null) "yes" else "no"})"
+                return UsbOut(c, outEp, inEp)
             }
             c.releaseInterface(itf)
         }
@@ -95,11 +100,37 @@ object UsbLink {
     }
 }
 
-class UsbOut(private val c: UsbDeviceConnection, private val ep: UsbEndpoint) : OutputStream() {
+class UsbOut(
+    private val c: UsbDeviceConnection,
+    private val ep: UsbEndpoint,
+    private val epIn: UsbEndpoint? = null
+) : OutputStream() {
+    @Volatile private var closed = false
     override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
     override fun write(b: ByteArray, off: Int, len: Int) {
         val src = if (off == 0) b else b.copyOfRange(off, off + len)
-        if (c.bulkTransfer(ep, src, len, 1000) < 0) throw IOException("USB write failed")
+        val rc = c.bulkTransfer(ep, src, len, 1000)
+        if (rc < 0) throw IOException("USB write failed (rc=$rc, len=$len, timeout 1000 ms)")
     }
-    override fun close() = c.close()
+    override fun close() { closed = true; c.close() }
+
+    /** Bytes the DAP sends back (media commands). Null if the accessory exposes no IN endpoint. */
+    fun input(): java.io.InputStream? = epIn?.let { inEp ->
+        object : java.io.InputStream() {
+            private val tmp = ByteArray(512)
+            private var pos = 0
+            private var end = 0
+            override fun read(): Int { val one = ByteArray(1); return if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 0xFF }
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                while (pos >= end) {
+                    if (closed) return -1
+                    val n = c.bulkTransfer(inEp, tmp, tmp.size, 250) // -1 on timeout: just poll again
+                    if (n > 0) { pos = 0; end = n }
+                }
+                val n = minOf(len, end - pos)
+                System.arraycopy(tmp, pos, b, off, n); pos += n
+                return n
+            }
+        }
+    }
 }
