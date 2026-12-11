@@ -134,3 +134,203 @@ class UsbOut(
         }
     }
 }
+
+/**
+ * Multiplexes a raw single-pipe OutputStream (USB AOA or Bluetooth SPP) into separate
+ * synchronized audio and command streams using `[type:1][len:4][payload:len]` frames
+ * after the initial 16-byte stream header.
+ */
+class FramedTransportMux(private val rawOut: OutputStream) {
+    private val lock = Any()
+    private var headerSent = false
+    private var scratch = ByteArray(8192)
+
+    val audioOut: OutputStream = object : OutputStream() {
+        override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (len <= 0) return
+            synchronized(lock) {
+                if (!headerSent) {
+                    headerSent = true
+                    rawOut.write(b, off, len)
+                    rawOut.flush()
+                    return
+                }
+                val needed = 5 + len
+                if (scratch.size < needed) scratch = ByteArray(needed)
+                scratch[0] = PKT_AUDIO.toByte()
+                scratch[1] = (len ushr 24).toByte()
+                scratch[2] = (len ushr 16).toByte()
+                scratch[3] = (len ushr 8).toByte()
+                scratch[4] = len.toByte()
+                System.arraycopy(b, off, scratch, 5, len)
+                rawOut.write(scratch, 0, needed)
+            }
+        }
+
+        override fun flush() {
+            synchronized(lock) { rawOut.flush() }
+        }
+    }
+
+    val cmdOut: OutputStream = object : OutputStream() {
+        override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (len <= 0) return
+            synchronized(lock) {
+                if (!headerSent) return
+                val pkt = ByteArray(5 + len)
+                pkt[0] = PKT_CMD.toByte()
+                pkt[1] = (len ushr 24).toByte()
+                pkt[2] = (len ushr 16).toByte()
+                pkt[3] = (len ushr 8).toByte()
+                pkt[4] = len.toByte()
+                System.arraycopy(b, off, pkt, 5, len)
+                rawOut.write(pkt, 0, pkt.size)
+                rawOut.flush()
+            }
+        }
+
+        override fun flush() {
+            synchronized(lock) { rawOut.flush() }
+        }
+    }
+}
+
+class FramedDemuxResult(
+    val audioStream: java.io.DataInputStream,
+    private val closeFn: () -> Unit
+) : java.io.Closeable {
+    override fun close() = closeFn()
+}
+
+/**
+ * Inspects the initial 16-byte stream header.
+ * - If magic == MAGIC_FRAMED, launches a demux thread that dispatches PKT_CMD bytes
+ *   immediately to [onCommand] and forwards pure PKT_AUDIO bytes into [audioStream].
+ * - Otherwise (legacy MAGIC), replays the 16-byte header + remaining stream directly.
+ */
+fun openFramedOrLegacyStream(
+    rawIn: java.io.InputStream,
+    onCommand: (Int) -> Unit
+): FramedDemuxResult {
+    val header16 = ByteArray(16)
+    val rawDis = java.io.DataInputStream(rawIn)
+    rawDis.readFully(header16)
+    val magic = java.nio.ByteBuffer.wrap(header16, 0, 4).int
+    if (magic != MAGIC_FRAMED) {
+        val combined = java.io.SequenceInputStream(java.io.ByteArrayInputStream(header16), rawIn)
+        return FramedDemuxResult(java.io.DataInputStream(combined)) {
+            try { rawIn.close() } catch (_: Throwable) {}
+        }
+    }
+
+    // Rewrite normalized MAGIC so downstream mixer/decoders remain transport-agnostic.
+    val normalizedHeader = header16.copyOf()
+    normalizedHeader[0] = (MAGIC ushr 24).toByte()
+    normalizedHeader[1] = (MAGIC ushr 16).toByte()
+    normalizedHeader[2] = (MAGIC ushr 8).toByte()
+    normalizedHeader[3] = MAGIC.toByte()
+
+    val eofSentinel = ByteArray(0)
+    val queue = java.util.concurrent.ArrayBlockingQueue<ByteArray>(96)
+    val queuedBytes = java.util.concurrent.atomic.AtomicInteger(0)
+    val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+    queue.offer(normalizedHeader)
+    queuedBytes.addAndGet(normalizedHeader.size)
+
+    val audioPipe = object : java.io.InputStream() {
+        private var cur: ByteArray? = null
+        private var curPos = 0
+
+        private fun nextChunk(): ByteArray? {
+            while (true) {
+                val c = cur
+                if (c != null && curPos < c.size) return c
+                if (closed.get() && queue.isEmpty()) return null
+                val pulled = try { queue.take() } catch (_: InterruptedException) { return null }
+                if (pulled === eofSentinel) {
+                    closed.set(true)
+                    return null
+                }
+                queuedBytes.addAndGet(-pulled.size)
+                cur = pulled
+                curPos = 0
+                if (pulled.isNotEmpty()) return pulled
+            }
+        }
+
+        override fun read(): Int {
+            val c = nextChunk() ?: return -1
+            return c[curPos++].toInt() and 0xFF
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            val c = nextChunk() ?: return -1
+            val n = minOf(len, c.size - curPos)
+            System.arraycopy(c, curPos, b, off, n)
+            curPos += n
+            return n
+        }
+
+        override fun available(): Int {
+            val curRem = cur?.let { it.size - curPos } ?: 0
+            return curRem + queuedBytes.get().coerceAtLeast(0)
+        }
+
+        override fun close() {
+            if (closed.compareAndSet(false, true)) {
+                queue.offer(eofSentinel)
+                try { rawIn.close() } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    val demuxThread = thread(name = "usb-framed-demux", isDaemon = true) {
+        try {
+            while (!closed.get()) {
+                val type = rawDis.readUnsignedByte()
+                val len = rawDis.readInt()
+                if (len < 0 || len > 524_288) break
+                val payload = ByteArray(len)
+                rawDis.readFully(payload)
+                when (type) {
+                    PKT_AUDIO -> {
+                        if (payload.isNotEmpty()) {
+                            while (!queue.offer(payload)) {
+                                val dropped = queue.poll() ?: break
+                                queuedBytes.addAndGet(-dropped.size)
+                            }
+                            queuedBytes.addAndGet(payload.size)
+                        }
+                    }
+                    PKT_CMD -> {
+                        var stop = false
+                        for (b in payload) {
+                            val cmd = b.toInt() and 0xFF
+                            if (cmd == CMD_SHUTDOWN) {
+                                stop = true
+                                break
+                            }
+                            try { onCommand(cmd) } catch (_: Throwable) {}
+                        }
+                        if (stop) break
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            closed.set(true)
+            queue.offer(eofSentinel)
+        }
+    }
+
+    return FramedDemuxResult(java.io.DataInputStream(audioPipe)) {
+        audioPipe.close()
+        try { demuxThread.interrupt() } catch (_: Throwable) {}
+    }
+}
+

@@ -1,0 +1,253 @@
+package dev.dapdac
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun WirelessProtocolSelector() {
+    HorizontalDivider(color = MaterialTheme.colorScheme.surface)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Wireless transport protocol", style = MaterialTheme.typography.labelMedium)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            FilterChip(
+                selected = !Bus.useUdpWireless,
+                onClick = { Bus.useUdpWireless = false },
+                modifier = Modifier.testTag("wireless_tcp_chip"),
+                label = { Text("TCP (Reliable)", maxLines = 1, softWrap = false) }
+            )
+            FilterChip(
+                selected = Bus.useUdpWireless,
+                onClick = { Bus.useUdpWireless = true },
+                modifier = Modifier.testTag("wireless_udp_chip"),
+                label = { Text("UDP (Low latency)", maxLines = 1, softWrap = false) }
+            )
+        }
+        Text(
+            if (Bus.useUdpWireless) {
+                "UDP streams sequenced datagrams with jitter reorder + packet-loss concealment (media commands stay on TCP)."
+            } else {
+                "TCP guarantees zero packet drops and exact frame order on healthy Wi-Fi."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SenderCaptureFilterCard(
+    onOpenAppPicker: () -> Unit,
+    onClearPackages: () -> Unit
+) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Audio capture filter", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Control which sound categories and apps are captured. Phone calls, ringtones, and alarms stay on the source phone.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                FilterChip(
+                    selected = Bus.captureMediaOnly,
+                    onClick = { Bus.captureMediaOnly = true },
+                    modifier = Modifier.testTag("capture_usage_media_chip"),
+                    label = { Text("Music only", maxLines = 1, softWrap = false) }
+                )
+                FilterChip(
+                    selected = !Bus.captureMediaOnly,
+                    onClick = { Bus.captureMediaOnly = false },
+                    modifier = Modifier.testTag("capture_usage_all_chip"),
+                    label = { Text("Media + Games", maxLines = 1, softWrap = false) }
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onOpenAppPicker,
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("select_capture_apps_button")
+                ) {
+                    val label = if (Bus.capturePackages.isEmpty()) {
+                        "Select apps (All)"
+                    } else {
+                        "Selected apps (${Bus.capturePackages.size})"
+                    }
+                    Text(label, maxLines = 1, softWrap = false)
+                }
+                if (Bus.capturePackages.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = onClearPackages,
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("clear_capture_apps_button")
+                    ) {
+                        Text("All")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SenderQualityCodecCard() {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Audio quality & codec", style = MaterialTheme.typography.titleMedium)
+            Text(
+                if (Bus.transport == Transport.BLUETOOTH) {
+                    "Bluetooth SPP uses compressed Opus or AAC for reliable bandwidth."
+                } else {
+                    "PCM is uncompressed lossless (default). Switch to FLAC manually for lossless compression, or Opus/AAC on congested links."
+                },
+                style = MaterialTheme.typography.bodySmall
+            )
+
+            Text("Quick presets", style = MaterialTheme.typography.labelMedium)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                AssistChip(
+                    onClick = {
+                        if (Bus.transport != Transport.BLUETOOTH) {
+                            Bus.codec = CodecMode.PCM; Bus.bitDepth = 24; Bus.sampleRate = 96000
+                        }
+                    },
+                    enabled = Bus.transport != Transport.BLUETOOTH,
+                    label = { Text("Hi-Res 24/96", maxLines = 1, softWrap = false) }
+                )
+                AssistChip(
+                    onClick = {
+                        if (Bus.transport != Transport.BLUETOOTH) {
+                            Bus.codec = CodecMode.PCM; Bus.bitDepth = 16; Bus.sampleRate = 44100
+                        }
+                    },
+                    enabled = Bus.transport != Transport.BLUETOOTH,
+                    label = { Text("CD 16/44.1", maxLines = 1, softWrap = false) }
+                )
+                AssistChip(
+                    onClick = {
+                        if (Bus.transport != Transport.BLUETOOTH) Bus.codec = CodecMode.PCM
+                        Bus.bitDepth = 16; Bus.sampleRate = 48000; Bus.bufferMode = BufferMode.UltraLow
+                    },
+                    label = { Text("Low latency", maxLines = 1, softWrap = false) }
+                )
+                AssistChip(
+                    onClick = {
+                        Bus.codec = CodecMode.OPUS; Bus.codecBitrate = 160_000; Bus.sampleRate = 48000
+                    },
+                    label = { Text("BT / Saver", maxLines = 1, softWrap = false) }
+                )
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                FilterChip(
+                    selected = Bus.codec == CodecMode.PCM && Bus.transport != Transport.BLUETOOTH,
+                    onClick = { Bus.codec = CodecMode.PCM },
+                    enabled = Bus.transport != Transport.BLUETOOTH,
+                    modifier = Modifier.testTag("codec_pcm_chip"),
+                    label = { Text("PCM (Lossless)", maxLines = 1, softWrap = false) }
+                )
+                FilterChip(
+                    selected = Bus.codec == CodecMode.FLAC && Bus.transport != Transport.BLUETOOTH,
+                    onClick = { Bus.codec = CodecMode.FLAC },
+                    enabled = Bus.transport != Transport.BLUETOOTH,
+                    modifier = Modifier.testTag("codec_flac_chip"),
+                    label = { Text("FLAC (Lossless)", maxLines = 1, softWrap = false) }
+                )
+                FilterChip(
+                    selected = Bus.codec == CodecMode.OPUS,
+                    onClick = {
+                        Bus.codec = CodecMode.OPUS
+                        if (Bus.sampleRate !in listOf(48000, 24000, 16000)) Bus.sampleRate = 48000
+                    },
+                    modifier = Modifier.testTag("codec_opus_chip"),
+                    label = { Text("Opus", maxLines = 1, softWrap = false) }
+                )
+                FilterChip(
+                    selected = Bus.codec == CodecMode.AAC,
+                    onClick = {
+                        Bus.codec = CodecMode.AAC
+                        if (Bus.sampleRate > 48000) Bus.sampleRate = 48000
+                    },
+                    modifier = Modifier.testTag("codec_aac_chip"),
+                    label = { Text("AAC", maxLines = 1, softWrap = false) }
+                )
+            }
+
+            if (Bus.codec == CodecMode.PCM && Bus.transport != Transport.BLUETOOTH) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    FilterChip(
+                        selected = Bus.bitDepth == 16,
+                        onClick = { Bus.bitDepth = 16 },
+                        modifier = Modifier.testTag("bitdepth_16_chip"),
+                        label = { Text("16-bit", maxLines = 1, softWrap = false) }
+                    )
+                    FilterChip(
+                        selected = Bus.bitDepth == 24,
+                        onClick = { Bus.bitDepth = 24 },
+                        modifier = Modifier.testTag("bitdepth_24_chip"),
+                        label = { Text("24-bit PCM", maxLines = 1, softWrap = false) }
+                    )
+                    FilterChip(
+                        selected = Bus.bitDepth == 32,
+                        onClick = { Bus.bitDepth = 32 },
+                        modifier = Modifier.testTag("bitdepth_32f_chip"),
+                        label = { Text("32-bit float", maxLines = 1, softWrap = false) }
+                    )
+                }
+            } else if (Bus.codec == CodecMode.FLAC && Bus.transport != Transport.BLUETOOTH) {
+                Text(
+                    "Manual lossless FLAC compression (16-bit PCM). Never applied automatically.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    FilterChip(Bus.codecBitrate == 96_000, { Bus.codecBitrate = 96_000 }, label = { Text("96 kbps", maxLines = 1, softWrap = false) })
+                    FilterChip(Bus.codecBitrate == 160_000, { Bus.codecBitrate = 160_000 }, label = { Text("160 kbps", maxLines = 1, softWrap = false) })
+                    FilterChip(Bus.codecBitrate == 256_000, { Bus.codecBitrate = 256_000 }, label = { Text("256 kbps", maxLines = 1, softWrap = false) })
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if ((Bus.codec == CodecMode.PCM || Bus.codec == CodecMode.FLAC) && Bus.transport != Transport.BLUETOOTH) {
+                    FilterChip(Bus.sampleRate == 96000, { Bus.sampleRate = 96000 }, label = { Text("Studio · 96k", maxLines = 1, softWrap = false) })
+                }
+                FilterChip(Bus.sampleRate == 48000, { Bus.sampleRate = 48000 }, label = { Text("High · 48k", maxLines = 1, softWrap = false) })
+                if (Bus.codec != CodecMode.OPUS) {
+                    FilterChip(Bus.sampleRate == 44100, { Bus.sampleRate = 44100 }, label = { Text("CD · 44.1k", maxLines = 1, softWrap = false) })
+                    FilterChip(Bus.sampleRate == 32000, { Bus.sampleRate = 32000 }, label = { Text("Med · 32k", maxLines = 1, softWrap = false) })
+                }
+                FilterChip(Bus.sampleRate == 24000, { Bus.sampleRate = 24000 }, label = { Text("Low · 24k", maxLines = 1, softWrap = false) })
+                FilterChip(Bus.sampleRate == 16000, { Bus.sampleRate = 16000 }, label = { Text("V.low · 16k", maxLines = 1, softWrap = false) })
+            }
+        }
+    }
+}

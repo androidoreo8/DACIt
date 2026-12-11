@@ -10,58 +10,87 @@ object WifiDirectHelper {
     private var manager: WifiP2pManager? = null
     private var channel: WifiP2pManager.Channel? = null
     private var discoveryReceiver: BroadcastReceiver? = null
-    private var discoveryContext: Context? = null
+    private var appContext: Context? = null
 
     fun init(ctx: Context) {
+        val app = ctx.applicationContext
+        appContext = app
         if (manager == null) {
-            manager = ctx.getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
-            channel = manager?.initialize(ctx, Looper.getMainLooper(), null)
+            manager = app.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+            channel = manager?.initialize(app, Looper.getMainLooper(), null)
         }
     }
 
     @SuppressLint("MissingPermission")
     fun listen(ctx: Context) {
+        if (!hasNearbyOrLocationPermission(ctx)) {
+            refreshPermissionState(ctx)
+            Bus.directOn = false
+            Bus.rxStatus = "Grant Wi-Fi / Location permission for Wi-Fi Direct"
+            return
+        }
         init(ctx)
-        val m = manager ?: run { Bus.rxStatus = "Wi-Fi Direct not supported"; return }
-        val c = channel ?: return
+        val app = ctx.applicationContext
+        val m = manager ?: run {
+            Bus.directOn = false
+            Bus.rxStatus = "Wi-Fi Direct not supported"
+            return
+        }
+        val c = channel ?: run {
+            Bus.directOn = false
+            Bus.rxStatus = "Wi-Fi Direct channel unavailable"
+            return
+        }
 
-        stopListenInternal(ctx)
+        stopListenInternal()
         Bus.directOn = true
 
         Bus.rxStatus = "Wi-Fi Direct: preparing listener…"
         thread {
             Thread.sleep(400)
-            m.discoverPeers(c, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() { Bus.rxStatus = "Wi-Fi Direct: discovering…" }
-                override fun onFailure(reason: Int) { Bus.rxStatus = "Wi-Fi Direct discovery failed: $reason" }
-            })
+            try {
+                m.discoverPeers(c, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() { Bus.rxStatus = "Wi-Fi Direct: discovering…" }
+                    override fun onFailure(reason: Int) {
+                        Bus.directOn = false
+                        Bus.rxStatus = "Wi-Fi Direct discovery failed ($reason)"
+                    }
+                })
+            } catch (_: SecurityException) {
+                Bus.directOn = false
+                Bus.rxStatus = "Wi-Fi Direct permission denied"
+            }
         }
 
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (intent.action != WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION) return
-                m.requestConnectionInfo(c) { info ->
-                    if (info.groupFormed && info.isGroupOwner) {
-                        Bus.rxStatus = "Wi-Fi Direct: group formed, waiting for sender…"
-                    } else if (info.groupFormed) {
-                        Bus.rxStatus = "Wi-Fi Direct: connected"
+                try {
+                    m.requestConnectionInfo(c) { info ->
+                        if (info.groupFormed && info.isGroupOwner) {
+                            Bus.rxStatus = "Wi-Fi Direct: group formed, waiting for sender…"
+                        } else if (info.groupFormed) {
+                            Bus.rxStatus = "Wi-Fi Direct: connected"
+                        }
                     }
-                }
+                } catch (_: SecurityException) {}
             }
         }
         discoveryReceiver = receiver
-        discoveryContext = ctx.applicationContext
-        ctx.registerReceiver(receiver, IntentFilter(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION))
+        app.registerReceiver(receiver, IntentFilter(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION))
     }
 
     @SuppressLint("MissingPermission")
     fun stopListen() {
         Bus.directOn = false
-        stopListenInternal(null)
+        stopListenInternal()
+        if (Bus.rxStatus.startsWith("Wi-Fi Direct")) {
+            Bus.rxStatus = if (Bus.rxOn) "Waiting for a sender…" else "Stopped"
+        }
     }
 
     @SuppressLint("MissingPermission")
-    private fun stopListenInternal(ctx: Context?) {
+    private fun stopListenInternal() {
         val m = manager
         val c = channel
         if (m != null && c != null) {
@@ -70,46 +99,66 @@ object WifiDirectHelper {
             try { m.removeGroup(c, null) } catch (_: Exception) {}
         }
         val r = discoveryReceiver
-        val rc = discoveryContext ?: ctx
+        val rc = appContext
         if (r != null && rc != null) {
             try { rc.unregisterReceiver(r) } catch (_: Exception) {}
         }
         discoveryReceiver = null
-        discoveryContext = null
     }
 
     @SuppressLint("MissingPermission")
     fun connect(ctx: Context, onConnected: (String) -> Unit) {
+        if (!hasNearbyOrLocationPermission(ctx)) {
+            refreshPermissionState(ctx)
+            Bus.txStatus = "Grant Wi-Fi / Location permission for Wi-Fi Direct"
+            return
+        }
         init(ctx)
         val m = manager ?: run { Bus.txStatus = "Wi-Fi Direct not supported"; return }
-        val c = channel ?: return
+        val c = channel ?: run { Bus.txStatus = "Wi-Fi Direct channel unavailable"; return }
         Bus.txStatus = "Wi-Fi Direct: discovering DAP…"
-        m.discoverPeers(c, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                thread {
-                    Thread.sleep(2000)
-                    m.requestPeers(c) { peerList ->
-                        val dap = peerList?.deviceList?.let { l -> l.firstOrNull { it.status == WifiP2pDevice.AVAILABLE } ?: l.firstOrNull() }
-                        if (dap == null) { Bus.txStatus = "Wi-Fi Direct: no peers found"; return@requestPeers }
-                        Bus.txStatus = "Wi-Fi Direct: asking ${dap.deviceName} to connect. Accept the prompt on the DAP."
-                        // groupOwnerIntent = 15 means "I do NOT want to be group owner" — the DAP wins and
-                        // becomes group owner, so we get its IP as groupOwnerAddress.
-                        val config = WifiP2pConfig().apply { deviceAddress = dap.deviceAddress; groupOwnerIntent = 15 }
-                        m.connect(c, config, object : WifiP2pManager.ActionListener {
-                            override fun onSuccess() {
-                                Bus.txStatus = "Wi-Fi Direct: connecting…"
-                                waitForGroup(ctx, m, c, onConnected)
+        try {
+            m.discoverPeers(c, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    thread {
+                        Thread.sleep(2000)
+                        try {
+                            m.requestPeers(c) { peerList ->
+                                val dap = peerList?.deviceList?.let { l ->
+                                    l.firstOrNull { it.status == WifiP2pDevice.AVAILABLE } ?: l.firstOrNull()
+                                }
+                                if (dap == null) {
+                                    Bus.txStatus = "Wi-Fi Direct: no peers found"
+                                    return@requestPeers
+                                }
+                                Bus.txStatus = "Wi-Fi Direct: asking ${dap.deviceName} to connect. Accept the prompt on the DAP."
+                                val config = WifiP2pConfig().apply {
+                                    deviceAddress = dap.deviceAddress
+                                    groupOwnerIntent = 15
+                                }
+                                m.connect(c, config, object : WifiP2pManager.ActionListener {
+                                    override fun onSuccess() {
+                                        Bus.txStatus = "Wi-Fi Direct: connecting…"
+                                        waitForGroup(m, c, onConnected)
+                                    }
+                                    override fun onFailure(reason: Int) {
+                                        Bus.txStatus = "Wi-Fi Direct connect failed ($reason)"
+                                    }
+                                })
                             }
-                            override fun onFailure(reason: Int) { Bus.txStatus = "Wi-Fi Direct connect failed: $reason" }
-                        })
+                        } catch (_: SecurityException) {
+                            Bus.txStatus = "Wi-Fi Direct permission denied"
+                        }
                     }
                 }
-            }
-            override fun onFailure(reason: Int) { Bus.txStatus = "Wi-Fi Direct discovery failed: $reason" }
-        })
+                override fun onFailure(reason: Int) { Bus.txStatus = "Wi-Fi Direct discovery failed ($reason)" }
+            })
+        } catch (_: SecurityException) {
+            Bus.txStatus = "Wi-Fi Direct permission denied"
+        }
     }
 
-    private fun waitForGroup(ctx: Context, m: WifiP2pManager, c: WifiP2pManager.Channel, onConnected: (String) -> Unit) {
+    private fun waitForGroup(m: WifiP2pManager, c: WifiP2pManager.Channel, onConnected: (String) -> Unit) {
         val done = java.util.concurrent.atomic.AtomicBoolean(false)
         thread {
             repeat(60) {

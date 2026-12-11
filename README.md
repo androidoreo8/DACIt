@@ -1,4 +1,4 @@
-![Fully AI-generated](https://img.shields.io/badge/AI--assisted-Claude%20Sonnet%205.5%20%2B%20DeepSeek-blueviolet)
+![AI-assisted](https://img.shields.io/badge/AI--assisted-Claude%20Sonnet%205.5%20%2B%20DeepSeek-blueviolet)
 
 # DACIt
 

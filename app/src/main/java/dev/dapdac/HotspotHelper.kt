@@ -12,6 +12,11 @@ object HotspotHelper {
 
     @SuppressLint("MissingPermission")
     fun start(ctx: Context) {
+        if (!hasNearbyOrLocationPermission(ctx)) {
+            refreshPermissionState(ctx)
+            Bus.rxStatus = "Grant Wi-Fi / Location permission to start hotspot"
+            return
+        }
         val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         // Use the system-generated credentials on all Android versions.
         wm.startLocalOnlyHotspot(callback(), Handler(Looper.getMainLooper()))
@@ -20,9 +25,16 @@ object HotspotHelper {
     private fun callback() = object : WifiManager.LocalOnlyHotspotCallback() {
         override fun onStarted(res: WifiManager.LocalOnlyHotspotReservation) {
             reservation = res
-            val cfg = res.softApConfiguration
-            Bus.hotspotSsid = cfg.ssid ?: ""
-            Bus.hotspotPass = cfg.passphrase ?: ""
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                val cfg = res.softApConfiguration
+                Bus.hotspotSsid = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    cfg.wifiSsid?.toString()?.removeSurrounding("\"") ?: ""
+                } else {
+                    @Suppress("DEPRECATION")
+                    cfg.ssid ?: ""
+                }
+                Bus.hotspotPass = cfg.passphrase ?: ""
+            }
             val ip = getHotspotIp()
             Bus.hotspotIp = ip
             Bus.rxStatus = "Hotspot ON — IP: $ip — SSID: ${Bus.hotspotSsid} — pass: ${Bus.hotspotPass}"
