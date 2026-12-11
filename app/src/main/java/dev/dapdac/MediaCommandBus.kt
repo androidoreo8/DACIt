@@ -5,12 +5,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
 /**
- * Shared state for remote media commands received from the DAP.
+ * Shared state for remote media commands received from the Receiver.
  * Pass 1: only logs what was received.
  * Pass 2: MediaControlListener will read [lastCommand] and dispatch it to a media app.
  */
 object MediaCommandBus {
-    /** The last command received from the DAP, or 0 if none. */
+    /** The last command received from the Receiver, or 0 if none. */
     var lastCommand by mutableStateOf(0)
     /** Human-readable name of the last command. */
     var lastCommandName by mutableStateOf("")
@@ -20,11 +20,16 @@ object MediaCommandBus {
     var receivedCount by mutableStateOf(0)
 
     fun record(cmd: Int) {
-        val name = when (cmd) {
-            CMD_PLAY -> "play"
-            CMD_PAUSE -> "pause"
-            CMD_NEXT -> "next"
-            CMD_PREV -> "prev"
+        val stepDecoded = decodeSeekStepCmd(cmd)
+        val name = when {
+            cmd == CMD_PLAY -> "play"
+            cmd == CMD_PAUSE -> "pause"
+            cmd == CMD_NEXT -> "next"
+            cmd == CMD_PREV -> "prev"
+            cmd == CMD_SEEK_FWD -> "seek fwd"
+            cmd == CMD_SEEK_BACK -> "seek back"
+            cmd == CMD_SEEK_END -> "seek end"
+            stepDecoded != null -> if (stepDecoded.first) "seek +${stepDecoded.second}s" else "seek -${stepDecoded.second}s"
             else -> "unknown($cmd)"
         }
         lastCommand = cmd

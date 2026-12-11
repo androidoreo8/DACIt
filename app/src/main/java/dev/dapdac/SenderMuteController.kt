@@ -3,15 +3,14 @@ package dev.dapdac
 import android.content.Context
 import android.media.AudioManager
 import android.media.audiofx.DynamicsProcessing
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
 class SenderMuteController(private val ctx: Context) {
     private var prevVol = -1
     private var mutedByUs = false
-    private var muteEffect: DynamicsProcessing? = null
-    private var effectSession = 0
-    private var lastKnownSessionId = 0
-    private var lastKnownPkg = ""
+    private val muteEffects = ConcurrentHashMap<Int, DynamicsProcessing>()
+    private val knownSessions = ConcurrentHashMap<Int, String>()
     @Volatile private var poller: Thread? = null
     @Volatile private var lastMuteEnabled = false
     @Volatile private var lastMuteMode = MuteMode.SessionAndMinVol
@@ -30,13 +29,21 @@ class SenderMuteController(private val ctx: Context) {
                     val curMute = Bus.mute
                     val curMode = Bus.muteMode
                     if (curMute) {
-                        if (!lastMuteEnabled || (lastMuteMode != MuteMode.SessionOnly && curMode == MuteMode.SessionOnly)) {
-                            if (curMode == MuteMode.SessionOnly) restoreVolume()
-                            if (lastKnownSessionId != 0 && muteEffect == null) {
-                                attachSessionEffect(lastKnownSessionId, lastKnownPkg)
+                        val switchedToSessionOnly =
+                            (lastMuteMode == MuteMode.StrictZero || lastMuteMode == MuteMode.SessionAndMinVol) &&
+                                (curMode == MuteMode.SessionOnly || curMode == MuteMode.StrictZeroSessionOnly)
+                        if (!lastMuteEnabled || switchedToSessionOnly || lastMuteMode != curMode) {
+                            if (curMode == MuteMode.SessionOnly || curMode == MuteMode.StrictZeroSessionOnly) {
+                                restoreVolume()
+                            }
+                            if (knownSessions.isNotEmpty()) {
+                                knownSessions.forEach { (sid, pkg) -> attachSessionEffect(sid, pkg) }
                             } else {
                                 try { MediaControlListener.muteCurrentSession(ctx, this) } catch (_: Throwable) {}
                             }
+                        }
+                        if (curMode == MuteMode.StrictZeroSessionOnly && muteEffects.isEmpty()) {
+                            try { MediaControlListener.muteCurrentSession(ctx, this) } catch (_: Throwable) {}
                         }
                         applyCurrentMuteMode()
                     } else if (lastMuteEnabled) {
@@ -56,7 +63,7 @@ class SenderMuteController(private val ctx: Context) {
     fun applyCurrentMuteMode() {
         if (!Bus.mute) return
         val mode = Bus.muteMode
-        if (mode == MuteMode.SessionOnly) return
+        if (mode == MuteMode.SessionOnly || mode == MuteMode.StrictZeroSessionOnly) return
         try {
             val am = ctx.getSystemService(AudioManager::class.java)
             val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -75,29 +82,38 @@ class SenderMuteController(private val ctx: Context) {
 
     fun attachSessionEffect(sessionId: Int, pkg: String) {
         if (sessionId == 0) return
-        lastKnownSessionId = sessionId
-        lastKnownPkg = pkg
+        knownSessions[sessionId] = pkg
         if (!Bus.mute) return
-        if (effectSession == sessionId && muteEffect != null) return
+        if (muteEffects.containsKey(sessionId)) return
         try {
-            releaseEffect()
-            val cfg = DynamicsProcessing.Config.Builder(
+            val cfgBuilder = DynamicsProcessing.Config.Builder(
                 DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
                 2, true, 0, true, 0, true, 0, true
-            ).setInputGainAllChannelsTo(-200f).build()
-            val dp = DynamicsProcessing(0, sessionId, cfg)
+            ).setInputGainAllChannelsTo(-200f)
+
+            if (Bus.muteMode == MuteMode.StrictZeroSessionOnly) {
+                val limiter = DynamicsProcessing.Limiter(
+                    true, true, 0, 1f, 50f, 100f, -100f, 0f
+                )
+                cfgBuilder.setLimiterAllChannelsTo(limiter)
+            }
+
+            val dp = DynamicsProcessing(0, sessionId, cfgBuilder.build())
             dp.enabled = true
-            muteEffect = dp
-            effectSession = sessionId
+            muteEffects[sessionId] = dp
         } catch (_: Throwable) {
-            releaseEffect()
+            muteEffects.remove(sessionId)?.let {
+                try { it.release() } catch (_: Throwable) {}
+            }
         }
     }
 
     fun releaseEffect() {
-        try { muteEffect?.release() } catch (_: Throwable) {}
-        muteEffect = null
-        effectSession = 0
+        val entries = muteEffects.values.toList()
+        muteEffects.clear()
+        for (dp in entries) {
+            try { dp.release() } catch (_: Throwable) {}
+        }
     }
 
     fun restoreVolume() {
@@ -114,6 +130,7 @@ class SenderMuteController(private val ctx: Context) {
         try { poller?.interrupt() } catch (_: Throwable) {}
         poller = null
         releaseEffect()
+        knownSessions.clear()
         restoreVolume()
     }
 }

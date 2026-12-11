@@ -285,6 +285,7 @@ class UdpAudioReceiver(
             val total = receivedCount + lostCount
             if (total > 0 && total % 25L == 0L) {
                 val pct = (lostCount.toFloat() * 100f) / total.toFloat()
+                TelemetryStore.updateRx(packetLossPct = pct)
                 mainHandler.post { Bus.rxPacketLossPct = pct }
             }
         }
@@ -304,6 +305,7 @@ class UdpAudioReceiver(
                 synchronized(lock) { lock.notifyAll() }
                 queue.offer(eofSentinel)
                 if (sessions.isEmpty()) {
+                    TelemetryStore.updateRx(packetLossPct = 0f)
                     mainHandler.post { Bus.rxPacketLossPct = 0f }
                 }
             }
@@ -384,6 +386,7 @@ class UdpAudioReceiver(
         sessions.clear()
         try { socket?.close() } catch (_: Throwable) {}
         socket = null
+        TelemetryStore.updateRx(packetLossPct = 0f)
         mainHandler.post { Bus.rxPacketLossPct = 0f }
     }
 }

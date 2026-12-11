@@ -48,6 +48,12 @@ class ReceiverService : Service() {
             svc.enqueueCommand(cmd)
         }
 
+        fun sendExtStatic(bytes: ByteArray) {
+            val svc = instance
+            if (svc == null || !Bus.rxOn || bytes.isEmpty()) return
+            svc.enqueueBytes(bytes)
+        }
+
         fun syncVolumeRemapStatic() {
             instance?.syncVolumeRemap()
         }
@@ -74,8 +80,16 @@ class ReceiverService : Service() {
     private var cmdExecutor: ExecutorService? = null
     private lateinit var mixer: ReceiverMixer
     private val powerLocks = PowerLocks("Receiver")
+    private val activeNetStreams = java.util.concurrent.atomic.AtomicInteger(0)
+    private val activeBtStreams = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var currentAudioSummary: String = ""
     @Volatile private var lastNotifKey: String = ""
+
+    private val keyRouter = HardwareMediaKeyRouter(
+        onSkip = { fwd -> enqueueCommand(if (fwd) CMD_NEXT else CMD_PREV) },
+        onSeekStep = { fwd, sec -> enqueueCommand(encodeSeekStepCmd(fwd, sec)) },
+        onSeekEnd = { enqueueCommand(CMD_SEEK_END) }
+    )
 
     private val remoteVolumeProvider = object : VolumeProvider(VOLUME_CONTROL_RELATIVE, 100, 50) {
         override fun onAdjustVolume(direction: Int) {
@@ -101,19 +115,23 @@ class ReceiverService : Service() {
                 currentAudioSummary = ""
                 Bus.rxNote = ""
                 Bus.rxMediaPaused = false
-                Bus.rxKbps = 0
-                Bus.rxPacketLossPct = 0f
-                Bus.rxWaveform = FloatArray(32)
+                Bus.rxUsbConnected = false
+                Bus.rxNetClients = 0
+                Bus.rxHotspotConnected = false
+                Bus.rxBtConnected = false
+                TelemetryStore.resetRx()
                 syncVolumeRemap(forceActive = false)
                 if (running && !destroying) {
                     Bus.rxStatus = if (Bus.btOn) "Bluetooth & Network waiting for a sender…"
                     else "Sender disconnected — waiting for a sender…"
                 }
-                updateNotification()
-            }
+                updateNotification(force = true)
+            },
+            onUsbDacUnpluggedPause = { enqueueCommand(CMD_PAUSE) }
         )
         ensureMediaSession()
         runCatching { AudioHalHelper.inspectOutputHal(this) }
+        BluetoothSppHelper.syncAdapterState(this)
     }
 
     override fun onBind(i: Intent?) = null
@@ -135,11 +153,12 @@ class ReceiverService : Service() {
             override fun onPause() { enqueueCommand(CMD_PAUSE) }
             override fun onSkipToNext() { enqueueCommand(CMD_NEXT) }
             override fun onSkipToPrevious() { enqueueCommand(CMD_PREV) }
-            override fun onRewind() { enqueueCommand(CMD_PREV) }
-            override fun onFastForward() { enqueueCommand(CMD_NEXT) }
+            override fun onRewind() { enqueueCommand(encodeSeekStepCmd(false, Bus.seekStepSec)) }
+            override fun onFastForward() { enqueueCommand(encodeSeekStepCmd(true, Bus.seekStepSec)) }
+            override fun onSeekTo(pos: Long) { enqueueBytes(ControlEnvelope.encodeSeekPos(pos)) }
             override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
-                val ke = mediaButtonIntent.parcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
-                if (ke?.action == KeyEvent.ACTION_DOWN && handleMediaKeyCode(ke.keyCode)) return true
+                val ke = mediaButtonIntent.parcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT) ?: return false
+                if (handleMediaKeyEvent(ke)) return true
                 return super.onMediaButtonEvent(mediaButtonIntent)
             }
         })
@@ -167,17 +186,36 @@ class ReceiverService : Service() {
         } catch (_: Throwable) {}
     }
 
-    private fun handleMediaKeyCode(keyCode: Int): Boolean {
-        return when (keyCode) {
+    private fun handleMediaKeyEvent(ke: KeyEvent): Boolean {
+        if (keyRouter.handleKeyEvent(ke)) return true
+        if (ke.action != KeyEvent.ACTION_DOWN) return false
+        return when (ke.keyCode) {
             KeyEvent.KEYCODE_MEDIA_PLAY -> { enqueueCommand(CMD_PLAY); true }
             KeyEvent.KEYCODE_MEDIA_PAUSE -> { enqueueCommand(CMD_PAUSE); true }
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> {
                 enqueueCommand(if (Bus.rxMediaPaused) CMD_PLAY else CMD_PAUSE)
                 true
             }
-            KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { enqueueCommand(CMD_NEXT); true }
-            KeyEvent.KEYCODE_MEDIA_PREVIOUS, KeyEvent.KEYCODE_MEDIA_REWIND -> { enqueueCommand(CMD_PREV); true }
             else -> false
+        }
+    }
+
+    private fun enqueueBytes(bytes: ByteArray) {
+        val exec = cmdExecutor ?: return
+        exec.execute {
+            if (commandOutputs.isEmpty()) return@execute
+            val dead = ArrayList<OutputStream>()
+            synchronized(cmdLock) {
+                for (co in commandOutputs) {
+                    try {
+                        co.write(bytes)
+                        co.flush()
+                    } catch (_: Throwable) {
+                        dead.add(co)
+                    }
+                }
+            }
+            if (dead.isNotEmpty()) commandOutputs.removeAll(dead.toSet())
         }
     }
 
@@ -208,13 +246,18 @@ class ReceiverService : Service() {
                 refreshRxStatusAndNotification()
                 return@execute
             }
-            when (cmd) {
-                CMD_PLAY -> { Bus.rxMediaPaused = false; Bus.rxNote = "Command sent: Play" }
-                CMD_PAUSE -> { Bus.rxMediaPaused = true; Bus.rxNote = "Command sent: Pause" }
-                CMD_NEXT -> Bus.rxNote = "Command sent: Next"
-                CMD_PREV -> Bus.rxNote = "Command sent: Previous"
-                CMD_VOL_UP -> Bus.rxNote = "Command sent: Volume +"
-                CMD_VOL_DOWN -> Bus.rxNote = "Command sent: Volume −"
+            val stepDecoded = decodeSeekStepCmd(cmd)
+            when {
+                cmd == CMD_PLAY -> { Bus.rxMediaPaused = false; Bus.rxNote = "Command sent: Play" }
+                cmd == CMD_PAUSE -> { Bus.rxMediaPaused = true; Bus.rxNote = "Command sent: Pause" }
+                cmd == CMD_NEXT -> Bus.rxNote = "Command sent: Next"
+                cmd == CMD_PREV -> Bus.rxNote = "Command sent: Previous"
+                cmd == CMD_VOL_UP -> Bus.rxNote = "Command sent: Volume +"
+                cmd == CMD_VOL_DOWN -> Bus.rxNote = "Command sent: Volume −"
+                cmd == CMD_SEEK_FWD -> Bus.rxNote = "Seek +${Bus.seekStepSec}s"
+                cmd == CMD_SEEK_BACK -> Bus.rxNote = "Seek −${Bus.seekStepSec}s"
+                cmd == CMD_SEEK_END -> Bus.rxNote = "Seek finished"
+                stepDecoded != null -> Bus.rxNote = SeekCurve.formatStepStatus(stepDecoded.first, stepDecoded.second)
                 else -> Bus.rxNote = "Command sent"
             }
             refreshRxStatusAndNotification()
@@ -251,7 +294,7 @@ class ReceiverService : Service() {
                 }
                 Intent.ACTION_MEDIA_BUTTON -> {
                     val ke = i.parcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
-                    if (ke?.action == KeyEvent.ACTION_DOWN) handleMediaKeyCode(ke.keyCode)
+                    if (ke != null) handleMediaKeyEvent(ke)
                     return START_STICKY
                 }
             }
@@ -300,14 +343,23 @@ class ReceiverService : Service() {
                 ctx = this,
                 isRunning = { running },
                 onSession = { id, label, dis, closable ->
-                    mixer.handleIncomingStream(id, label, dis, closable) {
-                        syncVolumeRemap(forceActive = true)
-                        Bus.rxStatus = if (mixer.sourceCount() > 1) {
-                            "Mixing ${mixer.sourceCount()} sources"
-                        } else {
-                            "Playing from $label"
+                    val netCount = activeNetStreams.incrementAndGet()
+                    Bus.rxNetClients = netCount
+                    if (Bus.hotspotIp.isNotBlank()) Bus.rxHotspotConnected = true
+                    try {
+                        mixer.handleIncomingStream(id, label, dis, closable) {
+                            syncVolumeRemap(forceActive = true)
+                            Bus.rxStatus = if (mixer.sourceCount() > 1) {
+                                "Mixing ${mixer.sourceCount()} sources"
+                            } else {
+                                "Playing from $label"
+                            }
+                            updateNotification()
                         }
-                        updateNotification()
+                    } finally {
+                        val rem = activeNetStreams.decrementAndGet().coerceAtLeast(0)
+                        Bus.rxNetClients = rem
+                        if (rem == 0) Bus.rxHotspotConnected = false
                     }
                 }
             )
@@ -332,8 +384,13 @@ class ReceiverService : Service() {
                 val label = btName?.takeIf { it.isNotBlank() } ?: "Bluetooth"
                 val id = "bt-${sock.remoteDevice?.address ?: System.nanoTime()}"
                 var demux: FramedDemuxResult? = null
+                Bus.rxBtConnected = activeBtStreams.incrementAndGet() > 0
                 try {
-                    demux = openFramedOrLegacyStream(sock.inputStream.buffered(32768)) { cmd -> handleIncoming(cmd) }
+                    demux = openFramedOrLegacyStream(
+                        rawIn = sock.inputStream.buffered(32768),
+                        onCommand = { cmd -> handleIncoming(cmd) },
+                        onExtFrame = { type, payload -> handleIncomingExt(type, payload, out) }
+                    )
                     mixer.handleIncomingStream(id, label, demux.audioStream, demux) {
                         syncVolumeRemap(forceActive = true)
                         Bus.rxStatus = "Playing from $label (Bluetooth)"
@@ -343,6 +400,7 @@ class ReceiverService : Service() {
                 } catch (t: Throwable) {
                     logCrash(this@ReceiverService, t)
                 } finally {
+                    Bus.rxBtConnected = activeBtStreams.decrementAndGet().coerceAtLeast(0) > 0
                     if (out != null) commandOutputs.remove(out)
                     activeBtSockets.remove(sock)
                     try { demux?.close() } catch (_: Throwable) {}
@@ -384,7 +442,11 @@ class ReceiverService : Service() {
     }
 
     private fun currentNotificationText(): String {
+        val snap = TelemetryStore.rxNowPlaying.value
         val note = Bus.rxNote
+        if (snap.isActive) {
+            return if (snap.artist.isNotBlank()) "${snap.title} — ${snap.artist}" else snap.title
+        }
         return when {
             currentAudioSummary.isNotBlank() && Bus.rxMediaPaused -> "Source paused · $currentAudioSummary"
             currentAudioSummary.isNotBlank() && note.isNotBlank() && note != "Source playing" -> "$note · $currentAudioSummary"
@@ -397,24 +459,31 @@ class ReceiverService : Service() {
 
     private fun updateSessionMetadataAndState() {
         val session = mediaSession ?: return
-        val playing = !Bus.rxMediaPaused
+        val snap = TelemetryStore.rxNowPlaying.value
+        val playing = if (snap.isActive) snap.isPlaying else !Bus.rxMediaPaused
         val state = if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
         val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or
             PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or
-            PlaybackState.ACTION_REWIND or PlaybackState.ACTION_FAST_FORWARD
+            PlaybackState.ACTION_REWIND or PlaybackState.ACTION_FAST_FORWARD or
+            PlaybackState.ACTION_SEEK_TO
+        val pos = if (snap.isActive && snap.durationMs > 0L) snap.estimatedPositionMs() else PlaybackState.PLAYBACK_POSITION_UNKNOWN
         session.setPlaybackState(
             PlaybackState.Builder()
                 .setActions(actions)
-                .setState(state, PlaybackState.PLAYBACK_POSITION_UNKNOWN, if (playing) 1f else 0f)
+                .setState(state, pos, if (playing) 1f else 0f)
                 .build()
         )
-        session.setMetadata(
-            MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, "DACIt Receiver")
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, currentNotificationText())
-                .putLong(MediaMetadata.METADATA_KEY_DURATION, -1L)
-                .build()
-        )
+        val metaBuilder = MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, snap.title.ifBlank { "DACIt Receiver" })
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, snap.artist.ifBlank { currentNotificationText() })
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, if (snap.durationMs > 0L) snap.durationMs else -1L)
+        if (snap.album.isNotBlank()) {
+            metaBuilder.putString(MediaMetadata.METADATA_KEY_ALBUM, snap.album)
+        }
+        if (snap.artBitmap != null) {
+            metaBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, snap.artBitmap)
+        }
+        session.setMetadata(metaBuilder.build())
     }
 
     private fun pi(action: String, code: Int): PendingIntent = PendingIntent.getService(
@@ -429,10 +498,11 @@ class ReceiverService : Service() {
             this, 100, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val snap = TelemetryStore.rxNowPlaying.value
         val toggleText = if (Bus.rxMediaPaused) "Play" else "Pause"
         val toggleIcon = if (Bus.rxMediaPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
         val builder = Notification.Builder(this, "dac")
-            .setContentTitle("DACIt Receiver")
+            .setContentTitle(snap.title.ifBlank { "DACIt Receiver" })
             .setContentText(currentNotificationText())
             .setSmallIcon(if (Bus.rxMediaPaused) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play)
             .setContentIntent(openAppIntent)
@@ -443,6 +513,7 @@ class ReceiverService : Service() {
             .addAction(Notification.Action.Builder(Icon.createWithResource(this, toggleIcon), toggleText, pi(ACTION_TOGGLE, 12)).build())
             .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_next), "Next", pi(ACTION_NEXT, 14)).build())
             .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel), "Stop", pi(ACTION_END, 15)).build())
+        snap.artBitmap?.let { builder.setLargeIcon(it) }
         mediaSession?.let { session ->
             builder.setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1, 2))
         }
@@ -450,8 +521,9 @@ class ReceiverService : Service() {
     }
 
     private fun updateNotification(force: Boolean = false) {
+        val snap = TelemetryStore.rxNowPlaying.value
         val text = currentNotificationText()
-        val key = "${Bus.rxMediaPaused}|$text"
+        val key = "${Bus.rxMediaPaused}|$text|${snap.title}|${snap.artHash}"
         if (!force && key == lastNotifKey) return
         lastNotifKey = key
         updateSessionMetadataAndState()
@@ -489,15 +561,22 @@ class ReceiverService : Service() {
                 thread(name = "rx-cmd-client", isDaemon = true) {
                     try {
                         val cin = s.getInputStream()
-                        val cmdBuf = ByteArray(1)
-                        while (running) {
-                            val n = cin.read(cmdBuf)
-                            if (n < 0) break
-                            if (n == 1) {
-                                val c = cmdBuf[0].toInt() and 0xFF
-                                if (c == CMD_SHUTDOWN) break
-                                handleIncoming(c)
+                        val cout = s.getOutputStream()
+                        var stopHit = false
+                        val parser = ControlStreamParser(
+                            onSingleByte = { c ->
+                                if (c == CMD_SHUTDOWN) stopHit = true
+                                else handleIncoming(c)
+                            },
+                            onExtFrame = { type, payload ->
+                                handleIncomingExt(type, payload, cout)
                             }
+                        )
+                        val cmdBuf = ByteArray(4096)
+                        while (running && !stopHit) {
+                            val n = cin.read(cmdBuf, 0, cmdBuf.size)
+                            if (n < 0) break
+                            if (n > 0) parser.feedBytes(cmdBuf, 0, n)
                         }
                     } catch (_: Throwable) {
                     } finally {
@@ -509,7 +588,45 @@ class ReceiverService : Service() {
         }
     }
 
-    private fun dispatchLocalDapMedia(keyCode: Int, label: String, listenerAction: () -> String) {
+    private fun handleIncomingExt(type: Int, payload: ByteArray, replyOut: OutputStream?) {
+        when (type) {
+            EXT_META -> {
+                val m = ControlEnvelope.decodeMeta(payload) ?: return
+                TelemetryStore.publishRxMetadata(
+                    title = m.title,
+                    artist = m.artist,
+                    album = m.album,
+                    sourceLabel = m.sourceLabel,
+                    durationMs = m.durationMs,
+                    positionMs = m.positionMs,
+                    isPlaying = m.isPlaying,
+                    artHash = m.artHash
+                )
+                Bus.rxMediaPaused = !m.isPlaying
+                updateSessionMetadataAndState()
+                updateNotification(force = true)
+            }
+            EXT_ART -> {
+                val pair = ControlEnvelope.decodeArt(payload) ?: return
+                TelemetryStore.publishRxArtwork(pair.first, pair.second)
+                updateSessionMetadataAndState()
+                updateNotification(force = true)
+            }
+            EXT_PING -> {
+                val txNs = ControlEnvelope.decodePing(payload) ?: return
+                val pong = ControlEnvelope.encodePong(txNs, System.nanoTime())
+                val out = replyOut ?: commandOutputs.firstOrNull() ?: return
+                try {
+                    synchronized(out) {
+                        out.write(pong)
+                        out.flush()
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private fun dispatchLocalReceiverMedia(keyCode: Int, label: String, listenerAction: () -> String) {
         val result = if (MediaControlListener.isGranted(this)) {
             runCatching { listenerAction() }.getOrDefault("no controller")
         } else "no controller"
@@ -529,31 +646,46 @@ class ReceiverService : Service() {
                 }
             }
         }
-        Bus.rxNote = "DAP media: $label"
+        Bus.rxNote = "Receiver media: $label"
         refreshRxStatusAndNotification()
     }
 
     private fun handleIncoming(cmd: Int) {
-        when (cmd) {
-            CMD_PLAY -> dispatchLocalDapMedia(KeyEvent.KEYCODE_MEDIA_PLAY, "Play") { MediaControlListener.play(this) }
-            CMD_PAUSE -> dispatchLocalDapMedia(KeyEvent.KEYCODE_MEDIA_PAUSE, "Pause") { MediaControlListener.pause(this) }
-            CMD_NEXT -> dispatchLocalDapMedia(KeyEvent.KEYCODE_MEDIA_NEXT, "Next") { MediaControlListener.next(this) }
-            CMD_PREV -> dispatchLocalDapMedia(KeyEvent.KEYCODE_MEDIA_PREVIOUS, "Previous") { MediaControlListener.prev(this) }
-            CMD_VOL_UP -> adjustDapVolume(AudioManager.ADJUST_RAISE)
-            CMD_VOL_DOWN -> adjustDapVolume(AudioManager.ADJUST_LOWER)
-            CMD_STATE_PLAYING -> { Bus.rxMediaPaused = false; Bus.rxNote = "Source playing"; refreshRxStatusAndNotification() }
-            CMD_STATE_PAUSED -> { Bus.rxMediaPaused = true; Bus.rxNote = "Source paused"; refreshRxStatusAndNotification() }
-            CMD_STATE_NEXT -> { Bus.rxNote = "Source skipped next"; refreshRxStatusAndNotification() }
-            CMD_STATE_PREV -> { Bus.rxNote = "Source skipped previous"; refreshRxStatusAndNotification() }
-            CMD_STATE_NOCONTROL -> { Bus.rxNote = "No active media player on source"; refreshRxStatusAndNotification() }
+        val decodedSeek = decodeSeekStepCmd(cmd)
+        when {
+            cmd == CMD_PLAY -> dispatchLocalReceiverMedia(KeyEvent.KEYCODE_MEDIA_PLAY, "Play") { MediaControlListener.play(this) }
+            cmd == CMD_PAUSE -> dispatchLocalReceiverMedia(KeyEvent.KEYCODE_MEDIA_PAUSE, "Pause") { MediaControlListener.pause(this) }
+            cmd == CMD_NEXT -> dispatchLocalReceiverMedia(KeyEvent.KEYCODE_MEDIA_NEXT, "Next") { MediaControlListener.next(this) }
+            cmd == CMD_PREV -> dispatchLocalReceiverMedia(KeyEvent.KEYCODE_MEDIA_PREVIOUS, "Previous") { MediaControlListener.prev(this) }
+            cmd == CMD_VOL_UP -> adjustReceiverVolume(AudioManager.ADJUST_RAISE)
+            cmd == CMD_VOL_DOWN -> adjustReceiverVolume(AudioManager.ADJUST_LOWER)
+            cmd == CMD_SEEK_FWD -> dispatchLocalReceiverMedia(KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, "Seek +${Bus.seekStepSec}s") {
+                MediaControlListener.seek(this, true, null)
+            }
+            cmd == CMD_SEEK_BACK -> dispatchLocalReceiverMedia(KeyEvent.KEYCODE_MEDIA_REWIND, "Seek −${Bus.seekStepSec}s") {
+                MediaControlListener.seek(this, false, null)
+            }
+            cmd == CMD_SEEK_END -> MediaControlListener.endSeekSession()
+            decodedSeek != null -> {
+                val (fwd, sec) = decodedSeek
+                val kc = if (fwd) KeyEvent.KEYCODE_MEDIA_FAST_FORWARD else KeyEvent.KEYCODE_MEDIA_REWIND
+                dispatchLocalReceiverMedia(kc, "Seek ${if (fwd) "+" else "−"}${sec}s") {
+                    MediaControlListener.seek(this, fwd, sec)
+                }
+            }
+            cmd == CMD_STATE_PLAYING -> { Bus.rxMediaPaused = false; Bus.rxNote = "Source playing"; refreshRxStatusAndNotification() }
+            cmd == CMD_STATE_PAUSED -> { Bus.rxMediaPaused = true; Bus.rxNote = "Source paused"; refreshRxStatusAndNotification() }
+            cmd == CMD_STATE_NEXT -> { Bus.rxNote = "Source skipped next"; refreshRxStatusAndNotification() }
+            cmd == CMD_STATE_PREV -> { Bus.rxNote = "Source skipped previous"; refreshRxStatusAndNotification() }
+            cmd == CMD_STATE_NOCONTROL -> { Bus.rxNote = "No active media player on source"; refreshRxStatusAndNotification() }
         }
     }
 
-    private fun adjustDapVolume(dir: Int) {
+    private fun adjustReceiverVolume(dir: Int) {
         try {
             val am = getSystemService(AudioManager::class.java)
             am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
-            Bus.rxNote = "DAP volume: ${am.getStreamVolume(AudioManager.STREAM_MUSIC)}/${am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}"
+            Bus.rxNote = "Receiver volume: ${am.getStreamVolume(AudioManager.STREAM_MUSIC)}/${am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}"
             refreshRxStatusAndNotification()
         } catch (_: Throwable) {}
     }
@@ -578,6 +710,9 @@ class ReceiverService : Service() {
                     if (out != null) commandOutputs.add(out)
                     val host = s.inetAddress.hostAddress ?: "Sender"
                     val id = "tcp-$host-${s.port}"
+                    val netCount = activeNetStreams.incrementAndGet()
+                    Bus.rxNetClients = netCount
+                    if (Bus.hotspotIp.isNotBlank()) Bus.rxHotspotConnected = true
                     try {
                         val d = DataInputStream(s.getInputStream().buffered(65536))
                         mixer.handleIncomingStream(id, host, d, s) {
@@ -592,6 +727,9 @@ class ReceiverService : Service() {
                     } catch (t: Throwable) {
                         if (running) logCrash(this@ReceiverService, t)
                     } finally {
+                        val rem = activeNetStreams.decrementAndGet().coerceAtLeast(0)
+                        Bus.rxNetClients = rem
+                        if (rem == 0) Bus.rxHotspotConnected = false
                         if (out != null) commandOutputs.remove(out)
                         activeSockets.remove(s)
                         try { s.close() } catch (_: Exception) {}
@@ -629,16 +767,22 @@ class ReceiverService : Service() {
             val stream = FileInputStream(it.fileDescriptor)
             val out = FileOutputStream(it.fileDescriptor)
             commandOutputs.add(out)
+            Bus.rxUsbConnected = true
             Bus.rxStatus = "USB open, waiting for header…"
             var demux: FramedDemuxResult? = null
             try {
-                demux = openFramedOrLegacyStream(AccStream(stream)) { cmd -> handleIncoming(cmd) }
+                demux = openFramedOrLegacyStream(
+                    rawIn = AccStream(stream),
+                    onCommand = { cmd -> handleIncoming(cmd) },
+                    onExtFrame = { type, payload -> handleIncomingExt(type, payload, out) }
+                )
                 mixer.handleIncomingStream("usb-aoa", "USB Cable", demux.audioStream, demux) {
                     syncVolumeRemap(forceActive = true)
                     Bus.rxStatus = "Playing over USB cable"
                     updateNotification()
                 }
             } finally {
+                Bus.rxUsbConnected = false
                 commandOutputs.remove(out)
                 try { demux?.close() } catch (_: Throwable) {}
             }
@@ -648,11 +792,14 @@ class ReceiverService : Service() {
     override fun onDestroy() {
         if (destroying) { try { super.onDestroy() } catch (_: Throwable) {}; return }
         destroying = true
+        keyRouter.cancelPending()
         try {
             instance = null
             running = false
             Bus.rxOn = false; Bus.rxMediaPaused = false; Bus.rxNote = ""; Bus.rxStatus = "Stopped"
-            Bus.audioInfo = ""; Bus.rxLevel = 0f; Bus.rxKbps = 0; Bus.rxPacketLossPct = 0f; Bus.rxWaveform = FloatArray(32)
+            Bus.rxUsbConnected = false; Bus.rxNetClients = 0; Bus.rxHotspotConnected = false; Bus.rxBtConnected = false
+            Bus.audioInfo = ""
+            TelemetryStore.resetRx()
             currentAudioSummary = ""
             if (Bus.hotspotIp.isNotBlank()) {
                 HotspotHelper.stop()

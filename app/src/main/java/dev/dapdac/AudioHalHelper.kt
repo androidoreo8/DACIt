@@ -8,6 +8,8 @@ import android.media.AudioManager
 import android.media.AudioMixerAttributes
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import androidx.annotation.RequiresApi
 
@@ -19,8 +21,21 @@ data class HalReport(
 )
 
 object AudioHalHelper {
-    private fun isUsbOutputDevice(d: AudioDeviceInfo): Boolean =
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    fun isUsbOutputDevice(d: AudioDeviceInfo): Boolean =
         d.type == AudioDeviceInfo.TYPE_USB_DEVICE || d.type == AudioDeviceInfo.TYPE_USB_HEADSET
+
+    fun deviceKey(d: AudioDeviceInfo): String {
+        val rawId = runCatching {
+            val addr = d.address
+            if (!addr.isNullOrBlank()) addr else d.productName?.toString().orEmpty()
+        }.getOrDefault("")
+        return "${d.type}:$rawId"
+    }
+
+    fun deviceLabel(d: AudioDeviceInfo): String =
+        d.productName?.toString()?.takeIf { it.isNotBlank() } ?: deviceTypeName(d.type)
 
     private fun deviceTypeName(type: Int): String = when (type) {
         AudioDeviceInfo.TYPE_USB_DEVICE -> "USB DAC"
@@ -50,39 +65,61 @@ object AudioHalHelper {
         val preferred = pickPreferredOutput(devices)
         var anyBitPerfect = false
         val sb = StringBuilder()
+        val options = ArrayList<OutputDeviceOption>()
+        val seenKeys = HashSet<String>()
 
         if (devices.isEmpty()) {
             val report = HalReport("No audio output devices reported", "No output endpoints found.", false, null)
-            Bus.halSummary = report.summary
-            Bus.halDetails = report.details
-            Bus.halSupportsBitPerfect = false
+            mainHandler.post {
+                Bus.halSummary = report.summary
+                Bus.halDetails = report.details
+                Bus.halSupportsBitPerfect = false
+                Bus.rxOutputDevices.clear()
+            }
             return report
         }
 
         for (d in devices) {
-            val name = d.productName?.toString()?.takeIf { it.isNotBlank() } ?: deviceTypeName(d.type)
+            val name = deviceLabel(d)
+            val typeStr = deviceTypeName(d.type)
             val rates = d.sampleRates.sorted().joinToString(", ") { rate ->
                 if (rate % 1000 == 0) "${rate / 1000}k" else "${rate / 1000.0}k"
             }.ifBlank { "OS default" }
             val encs = d.encodings.map(::encodingName).distinct().joinToString(", ").ifBlank { "default" }
+            var devBitPerfect = false
             var bitPerfectInfo = ""
             if (Build.VERSION.SDK_INT >= 34 && isUsbOutputDevice(d)) {
                 val attrs = runCatching { am.getSupportedMixerAttributes(d) }.getOrDefault(emptyList())
                 val bp = attrs.filter { it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT }
                 if (bp.isNotEmpty()) {
                     anyBitPerfect = true
+                    devBitPerfect = true
                     val bpRates = bp.map { "${it.format.sampleRate}Hz/${encodingName(it.format.encoding)}" }
                         .distinct().joinToString(", ")
                     bitPerfectInfo = "\n  BIT_PERFECT HAL: $bpRates"
                 }
             }
-            sb.append("• $name [${deviceTypeName(d.type)}]\n")
+            val key = deviceKey(d)
+            if (d.type != AudioDeviceInfo.TYPE_TELEPHONY && seenKeys.add(key)) {
+                options.add(
+                    OutputDeviceOption(
+                        key = key,
+                        label = name,
+                        typeLabel = typeStr,
+                        isUsbDac = isUsbOutputDevice(d),
+                        supportsBitPerfect = devBitPerfect
+                    )
+                )
+            }
+            sb.append("• $name [$typeStr]\n")
             sb.append("  Rates: $rates | Encodings: $encs$bitPerfectInfo\n")
         }
 
-        val prefName = preferred?.let {
-            it.productName?.toString()?.takeIf { p -> p.isNotBlank() } ?: deviceTypeName(it.type)
-        } ?: "System Output"
+        val sortedOptions = options.sortedWith(
+            compareByDescending<OutputDeviceOption> { it.isUsbDac }
+                .thenBy { it.label.lowercase() }
+        )
+        val prefName = preferred?.let(::deviceLabel) ?: "System Output"
         val summary = buildString {
             append(prefName)
             val rates = preferred?.sampleRates?.sorted()
@@ -92,10 +129,57 @@ object AudioHalHelper {
             if (anyBitPerfect) append(" · BIT_PERFECT ready")
         }
         val details = sb.toString().trim()
-        Bus.halSummary = summary
-        Bus.halDetails = details
-        Bus.halSupportsBitPerfect = anyBitPerfect
+        mainHandler.post {
+            Bus.halSummary = summary
+            Bus.halDetails = details
+            Bus.halSupportsBitPerfect = anyBitPerfect
+            Bus.rxOutputDevices.clear()
+            Bus.rxOutputDevices.addAll(sortedOptions)
+        }
         return HalReport(summary, details, anyBitPerfect, preferred)
+    }
+
+    fun resolveTargetOutputDevice(ctx: Context): AudioDeviceInfo? {
+        val am = ctx.getSystemService(AudioManager::class.java)
+        val devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
+        val key = Bus.rxOutputDeviceKey
+        if (key != "auto" && key.isNotBlank()) {
+            devices.firstOrNull { deviceKey(it) == key }?.let { return it }
+        }
+        if (Bus.rxUsbDacAutoRoute) {
+            devices.firstOrNull(::isUsbOutputDevice)?.let { return it }
+        }
+        return null
+    }
+
+    fun pickBestMixerSampleRate(preferredRate: Int, targetDevice: AudioDeviceInfo?): Int {
+        val devRates = targetDevice?.sampleRates?.filter { it in listOf(44100, 48000, 88200, 96000, 176400, 192000) }
+            ?.sorted().orEmpty()
+        if (devRates.isNotEmpty()) {
+            if (preferredRate in devRates) return preferredRate
+            devRates.firstOrNull { it >= preferredRate }?.let { return it }
+            return devRates.last()
+        }
+        return if (preferredRate in listOf(44100, 48000, 96000)) preferredRate else 48000
+    }
+
+    fun publishActiveOutput(dev: AudioDeviceInfo?, bitPerfect: Boolean, ctx: Context? = null) {
+        val label = if (dev != null) {
+            val tag = if (isUsbOutputDevice(dev)) "USB DAC: ${deviceLabel(dev)}" else deviceLabel(dev)
+            if (bitPerfect) "$tag · BIT_PERFECT" else tag
+        } else {
+            "System default output"
+        }
+        val key = dev?.let(::deviceKey).orEmpty()
+        mainHandler.post {
+            val changed = key.isNotBlank() && key != Bus.rxActiveOutputKey
+            Bus.rxActiveOutputLabel = label
+            Bus.rxActiveBitPerfect = bitPerfect
+            Bus.rxActiveOutputKey = key
+            if (changed && ctx != null) {
+                DacProfileManager.onOutputDeviceActivated(ctx, key)
+            }
+        }
     }
 
     private fun pickPreferredOutput(devices: List<AudioDeviceInfo>): AudioDeviceInfo? {
@@ -119,13 +203,23 @@ object AudioHalHelper {
         am: AudioManager,
         rate: Int,
         bitDepth: Int,
-        ch: Int
+        ch: Int,
+        preferredUsbDevice: AudioDeviceInfo? = null
     ): Pair<AudioDeviceInfo, AudioMixerAttributes>? {
-        val usbDevices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter(::isUsbOutputDevice)
+        val allUsb = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter(::isUsbOutputDevice)
+        val orderedUsb = if (preferredUsbDevice != null && isUsbOutputDevice(preferredUsbDevice)) {
+            listOf(preferredUsbDevice) + allUsb.filter { it.id != preferredUsbDevice.id }
+        } else {
+            allUsb
+        }
         val mask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
-        val wantedEnc = if (bitDepth == 24) AudioFormat.ENCODING_PCM_24BIT_PACKED else AudioFormat.ENCODING_PCM_16BIT
+        val wantedEnc = when (bitDepth) {
+            24 -> AudioFormat.ENCODING_PCM_24BIT_PACKED
+            32 -> AudioFormat.ENCODING_PCM_FLOAT
+            else -> AudioFormat.ENCODING_PCM_16BIT
+        }
 
-        for (dev in usbDevices) {
+        for (dev in orderedUsb) {
             val supported = runCatching { am.getSupportedMixerAttributes(dev) }.getOrDefault(emptyList())
             val exact = supported.firstOrNull { attr ->
                 attr.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT &&

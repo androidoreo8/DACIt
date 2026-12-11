@@ -251,3 +251,72 @@ fun SenderQualityCodecCard() {
         }
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun MuteModeControlCard() {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text("Mute phone speaker", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Applies live mid-stream and restores original volume when turned off",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(Bus.mute, { Bus.mute = it }, modifier = Modifier.testTag("settings_mute_switch"))
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                FilterChip(
+                    selected = Bus.muteMode == MuteMode.SessionAndMinVol,
+                    onClick = { Bus.muteMode = MuteMode.SessionAndMinVol },
+                    modifier = Modifier.testTag("mute_mode_session_min_chip"),
+                    label = { Text("Session + Vol 1", maxLines = 1, softWrap = false) }
+                )
+                FilterChip(
+                    selected = Bus.muteMode == MuteMode.SessionOnly,
+                    onClick = { Bus.muteMode = MuteMode.SessionOnly },
+                    modifier = Modifier.testTag("mute_mode_session_only_chip"),
+                    label = { Text("Session only", maxLines = 1, softWrap = false) }
+                )
+                FilterChip(
+                    selected = Bus.muteMode == MuteMode.StrictZeroSessionOnly,
+                    onClick = { Bus.muteMode = MuteMode.StrictZeroSessionOnly },
+                    modifier = Modifier.testTag("mute_mode_strict_session_chip"),
+                    label = { Text("Strict zero (Session)", maxLines = 1, softWrap = false) }
+                )
+                FilterChip(
+                    selected = Bus.muteMode == MuteMode.StrictZero,
+                    onClick = { Bus.muteMode = MuteMode.StrictZero },
+                    modifier = Modifier.testTag("mute_mode_strict_system_chip"),
+                    label = { Text("Strict zero (System)", maxLines = 1, softWrap = false) }
+                )
+            }
+
+            Text(
+                when (Bus.muteMode) {
+                    MuteMode.SessionAndMinVol ->
+                        "Mutes active music session(s) and keeps system media volume at 1 so playback capture never goes silent."
+                    MuteMode.SessionOnly ->
+                        "Attenuates active music session(s) without touching phone media, notification, ringtone, or alarm volumes."
+                    MuteMode.StrictZeroSessionOnly ->
+                        "Forces maximum session-level silence (-200 dB + limiter) strictly on active music session(s) only. Notifications, ringtones, alarms, and other apps' volumes stay completely untouched."
+                    MuteMode.StrictZero ->
+                        "Hard-locks phone media volume (STREAM_MUSIC) to 0. Mutes all media, games, and videos on the phone speaker—notifications, ringtones, and alarms still play normally unless your device links those volumes (some devices silence captured audio at 0)."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+

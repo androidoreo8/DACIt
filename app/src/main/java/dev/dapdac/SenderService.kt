@@ -1,7 +1,10 @@
 package dev.dapdac
 
 import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.bluetooth.BluetoothSocket
 import android.content.BroadcastReceiver
@@ -10,6 +13,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -33,18 +37,35 @@ class SenderService : Service() {
     companion object {
         @Volatile private var activeInstance: SenderService? = null
 
+        const val ACTION_TOGGLE_PAUSE = "dev.dapdac.TX_TOGGLE_PAUSE"
+        const val ACTION_TOGGLE_MUTE = "dev.dapdac.TX_TOGGLE_MUTE"
+        const val ACTION_STOP = "dev.dapdac.TX_STOP"
+
         fun onSourcePlaybackChanged(playing: Boolean, pkg: String) {
             val svc = activeInstance ?: return
-            if (!svc.running || svc.destroying) return
+            if (!svc.running || svc.destroying || svc.activeSourceMode != StreamSourceMode.SystemAudio) return
             val label = if (playing) "Source playing ($pkg)" else "Source paused ($pkg)"
             svc.updateTxStatus(label)
             val byte = if (playing) CMD_STATE_PLAYING else CMD_STATE_PAUSED
             thread(name = "state-send") { svc.fanout?.broadcastStateByte(byte) }
         }
+
+        fun onSourceMetaChanged(snap: NowPlayingSnapshot, artBytes: ByteArray?) {
+            val svc = activeInstance ?: return
+            if (!svc.running || svc.destroying) return
+            thread(name = "meta-send") { svc.fanout?.broadcastNowPlaying(snap, artBytes) }
+        }
+
+        fun runLatencyCalibration() {
+            val svc = activeInstance ?: return
+            if (!svc.running || svc.destroying) return
+            svc.fanout?.runLatencyCalibration()
+        }
     }
 
     @Volatile private var running = false
     @Volatile private var destroying = false
+    @Volatile private var activeSourceMode: StreamSourceMode = StreamSourceMode.SystemAudio
     private lateinit var muteController: SenderMuteController
     private var fanout: SenderFanout? = null
     private var projection: MediaProjection? = null
@@ -53,6 +74,7 @@ class SenderService : Service() {
     @Volatile private var attempts = 0
     @Volatile private var baseTxStatus: String = "Connecting…"
     @Volatile private var lastTxDetail: String = ""
+    @Volatile private var lastNotifKey: String = ""
 
     private val sessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -71,13 +93,51 @@ class SenderService : Service() {
         muteController = SenderMuteController(this)
     }
 
-    override fun onStartCommand(i: Intent, f: Int, id: Int): Int {
-        try {
-            getSystemService(NotificationManager::class.java)
-                .createNotificationChannel(android.app.NotificationChannel("dac", "DACIt", android.app.NotificationManager.IMPORTANCE_LOW))
-            goForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION, "Streaming to receiver")
+    override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+        if (i == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (i.action) {
+            ACTION_TOGGLE_PAUSE -> {
+                Bus.txPaused = !Bus.txPaused
+                writeCommand(if (Bus.txPaused) CMD_PAUSE_STREAM else CMD_RESUME_STREAM)
+                updateNotification(force = true)
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_MUTE -> {
+                Bus.mute = !Bus.mute
+                Prefs.scheduleSave(this)
+                updateNotification(force = true)
+                return START_NOT_STICKY
+            }
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
 
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        try {
+            val srcModeStr = i.getStringExtra("source_mode")
+            val hasExternalSource = DacItEngine.externalPcmSource != null
+            val sourceMode = when {
+                srcModeStr == StreamSourceMode.LocalPlayer.name -> StreamSourceMode.LocalPlayer
+                srcModeStr == StreamSourceMode.SystemAudio.name -> StreamSourceMode.SystemAudio
+                hasExternalSource || Bus.streamSourceMode == StreamSourceMode.LocalPlayer -> StreamSourceMode.LocalPlayer
+                else -> StreamSourceMode.SystemAudio
+            }
+            activeSourceMode = sourceMode
+
+            val fgsType = if (sourceMode == StreamSourceMode.SystemAudio) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            }
+            startForeground(1, buildNotification(sourceMode), fgsType)
+
+            if (sourceMode == StreamSourceMode.SystemAudio &&
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+            ) {
                 refreshPermissionState(this)
                 Bus.txStatus = "Audio capture permission required"
                 Bus.txOn = false
@@ -97,43 +157,53 @@ class SenderService : Service() {
                 else -> 48000
             }
 
-            val mp: MediaProjection = try {
-                getSystemService(MediaProjectionManager::class.java)
-                    .getMediaProjection(i.getIntExtra("code", 0), i.parcelableExtra<Intent>("data")!!)
-            } catch (t: Throwable) {
-                logCrash(this, t)
-                Bus.txStatus = "Screen capture failed: ${t.message ?: t.javaClass.simpleName}"
-                Bus.txOn = false
-                stopSelf()
-                return START_NOT_STICKY
+            var mp: MediaProjection? = null
+            if (sourceMode == StreamSourceMode.SystemAudio) {
+                mp = try {
+                    getSystemService(MediaProjectionManager::class.java)
+                        .getMediaProjection(i.getIntExtra("code", 0), i.parcelableExtra<Intent>("data")!!)
+                } catch (t: Throwable) {
+                    logCrash(this, t)
+                    Bus.txStatus = "Screen capture failed: ${t.message ?: t.javaClass.simpleName}"
+                    Bus.txOn = false
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                try {
+                    projection = mp
+                    ContextCompat.registerReceiver(
+                        this, sessionReceiver,
+                        IntentFilter(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION),
+                        ContextCompat.RECEIVER_EXPORTED
+                    )
+                } catch (t: Throwable) { logCrash(this, t) }
             }
 
-            try {
-                projection = mp
-                ContextCompat.registerReceiver(
-                    this, sessionReceiver,
-                    IntentFilter(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION),
-                    ContextCompat.RECEIVER_EXPORTED
-                )
-            } catch (t: Throwable) { logCrash(this, t) }
-
             running = true
-            muteController.start { running && !destroying }
+            if (sourceMode == StreamSourceMode.SystemAudio) {
+                muteController.start { running && !destroying }
+            }
             Bus.senderCommandSink = { cmd -> thread(name = "cmd-send") { writeCommand(cmd) } }
+            Bus.senderExtSink = { bytes -> thread(name = "ext-send") { fanout?.broadcastExtFrame(bytes) } }
+            LocalPlayerEngine.onMetadataBroadcast = { snap, artBytes ->
+                if (activeSourceMode == StreamSourceMode.LocalPlayer && running && !destroying) {
+                    fanout?.broadcastNowPlaying(snap, artBytes)
+                }
+            }
 
             Bus.txOn = true
             Bus.txPaused = false
-            Bus.txLevel = 0f
-            Bus.txKbps = 0
-            Bus.txWaveform = FloatArray(32)
+            TelemetryStore.resetTx()
             baseTxStatus = "Connecting…"
             lastTxDetail = ""
             Bus.txStatus = baseTxStatus
             attempts = 0
             Bus.senderInfo = "${formatRateKHz(rate)} · ${transport.name} · starting"
+            updateNotification(force = true)
+
             thread(name = "tx-reconnect") {
                 try {
-                    reconnectLoop(mp, transport, hosts, usb, btAddress, rate)
+                    reconnectLoop(mp, sourceMode, transport, hosts, usb, btAddress, rate)
                 } catch (t: Throwable) {
                     logCrash(this, t)
                 } finally {
@@ -149,24 +219,71 @@ class SenderService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun pi(action: String, code: Int): PendingIntent = PendingIntent.getService(
+        this, code, Intent(this, SenderService::class.java).setAction(action),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
+    private fun buildNotification(sourceMode: StreamSourceMode = activeSourceMode): Notification {
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel("dac", "DACIt", NotificationManager.IMPORTANCE_LOW))
+        val openAppIntent = PendingIntent.getActivity(
+            this, 101, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val pauseLabel = if (Bus.txPaused) "Resume" else "Pause"
+        val pauseIcon = if (Bus.txPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
+        val srcTag = if (sourceMode == StreamSourceMode.LocalPlayer) "Bit-Perfect Player" else "System Audio"
+        val sub = Bus.txStatus.ifBlank { "Streaming $srcTag" }
+        val builder = Notification.Builder(this, "dac")
+            .setContentTitle("DACIt Sender · $srcTag")
+            .setContentText(sub)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentIntent(openAppIntent)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(Icon.createWithResource(this, pauseIcon), pauseLabel, pi(ACTION_TOGGLE_PAUSE, 21)).build())
+        if (sourceMode == StreamSourceMode.SystemAudio) {
+            val muteLabel = if (Bus.mute) "Unmute" else "Mute"
+            builder.addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_lock_silent_mode), muteLabel, pi(ACTION_TOGGLE_MUTE, 22)).build())
+        }
+        builder.addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel), "Stop", pi(ACTION_STOP, 23)).build())
+        return builder.build()
+    }
+
+    private fun updateNotification(force: Boolean = false) {
+        val key = "${Bus.txPaused}|${Bus.mute}|${Bus.txStatus}|$activeSourceMode"
+        if (!force && key == lastNotifKey) return
+        lastNotifKey = key
+        try { getSystemService(NotificationManager::class.java).notify(1, buildNotification()) } catch (_: Throwable) {}
+    }
+
     internal fun attachMuteEffect(sessionId: Int, pkg: String) =
         muteController.attachSessionEffect(sessionId, pkg)
 
     private fun updateTxStatus(detail: String) {
         lastTxDetail = detail
         Bus.txStatus = "$baseTxStatus · $detail"
+        updateNotification()
     }
 
-    private fun commandLabel(cmd: Int): String = when (cmd) {
-        CMD_PLAY -> "Sent to DAP: Play"
-        CMD_PAUSE -> "Sent to DAP: Pause"
-        CMD_NEXT -> "Sent to DAP: Next"
-        CMD_PREV -> "Sent to DAP: Previous"
-        CMD_VOL_UP -> "Sent to DAP: Volume +"
-        CMD_VOL_DOWN -> "Sent to DAP: Volume −"
-        CMD_PAUSE_STREAM -> "Stream paused"
-        CMD_RESUME_STREAM -> baseTxStatus
-        else -> "Sent command to DAP"
+    private fun commandLabel(cmd: Int): String {
+        val step = decodeSeekStepCmd(cmd)
+        if (step != null) return "Sent to Receiver: Seek ${if (step.first) "+" else "−"}${step.second}s"
+        return when (cmd) {
+            CMD_PLAY -> "Sent to Receiver: Play"
+            CMD_PAUSE -> "Sent to Receiver: Pause"
+            CMD_NEXT -> "Sent to Receiver: Next"
+            CMD_PREV -> "Sent to Receiver: Previous"
+            CMD_VOL_UP -> "Sent to Receiver: Volume +"
+            CMD_VOL_DOWN -> "Sent to Receiver: Volume −"
+            CMD_SEEK_FWD -> "Sent to Receiver: Seek +"
+            CMD_SEEK_BACK -> "Sent to Receiver: Seek −"
+            CMD_SEEK_END -> "Seek finished"
+            CMD_PAUSE_STREAM -> "Stream paused"
+            CMD_RESUME_STREAM -> baseTxStatus
+            else -> "Sent command to Receiver"
+        }
     }
 
     private fun writeCommand(cmd: Int) {
@@ -176,26 +293,31 @@ class SenderService : Service() {
             } else if (cmd == CMD_RESUME_STREAM) {
                 lastTxDetail = ""
                 Bus.txStatus = baseTxStatus
+                updateNotification()
             }
             val fo = fanout
             if (fo == null || !fo.broadcastCommand(cmd)) {
                 Bus.txStatus = "Command channel not connected yet"
+                updateNotification()
                 return
             }
             if (cmd == CMD_RESUME_STREAM) {
                 lastTxDetail = ""
                 Bus.txStatus = baseTxStatus
+                updateNotification()
             } else {
                 updateTxStatus(commandLabel(cmd))
             }
         } catch (t: Throwable) {
             logCrash(this, t)
             Bus.txStatus = "Command failed: ${t.message ?: t.javaClass.simpleName}"
+            updateNotification()
         }
     }
 
     private fun reconnectLoop(
-        mp: MediaProjection,
+        mp: MediaProjection?,
+        sourceMode: StreamSourceMode,
         transport: Transport,
         hosts: List<String>,
         usb: String?,
@@ -208,18 +330,21 @@ class SenderService : Service() {
             try {
                 attempt++
                 attempts = attempt
-                muteController.applyCurrentMuteMode()
+                if (sourceMode == StreamSourceMode.SystemAudio) {
+                    muteController.applyCurrentMuteMode()
+                }
                 Bus.senderInfo = "${formatRateKHz(rate)} · ${transport.name} · attempt $attempt"
                 if (attempt > 1) {
                     baseTxStatus = if (transport == Transport.HOTSPOT) {
-                        "Waiting for the DAP's listener… (attempt $attempt/$maxAttempts)"
+                        "Waiting for the Receiver's listener… (attempt $attempt/$maxAttempts)"
                     } else {
                         "Reconnecting… (attempt $attempt/$maxAttempts)"
                     }
                     lastTxDetail = ""
                     Bus.txStatus = baseTxStatus
+                    updateNotification(force = true)
                 }
-                streamOnce(mp, transport, hosts, usb, btAddress, rate)
+                streamOnce(mp, sourceMode, transport, hosts, usb, btAddress, rate)
                 break
             } catch (e: SecurityException) {
                 refreshPermissionState(this)
@@ -230,12 +355,13 @@ class SenderService : Service() {
                 if (!running || destroying) break
                 if (attempt >= maxAttempts) { Bus.txStatus = "Giving up after $maxAttempts attempts. Tap Start streaming again."; break }
                 baseTxStatus = if (transport == Transport.HOTSPOT) {
-                    "Waiting for the DAP's listener… (attempt $attempt/$maxAttempts)"
+                    "Waiting for the Receiver's listener… (attempt $attempt/$maxAttempts)"
                 } else {
-                    "Connection refused — is the DAP's receiver running? (attempt $attempt/$maxAttempts)"
+                    "Connection refused — is the Receiver running? (attempt $attempt/$maxAttempts)"
                 }
                 lastTxDetail = ""
                 Bus.txStatus = baseTxStatus
+                updateNotification()
                 try { Thread.sleep(1500) } catch (_: InterruptedException) { break }
             } catch (t: Throwable) {
                 if (!running || destroying) break
@@ -243,6 +369,7 @@ class SenderService : Service() {
                 baseTxStatus = "Connection lost — retrying (attempt $attempt/$maxAttempts): ${t.javaClass.simpleName}"
                 lastTxDetail = ""
                 Bus.txStatus = baseTxStatus
+                updateNotification()
                 try { Thread.sleep(2000) } catch (_: InterruptedException) { break }
             }
         }
@@ -335,46 +462,91 @@ class SenderService : Service() {
     }
 
     private fun streamOnce(
-        mp: MediaProjection,
+        mp: MediaProjection?,
+        sourceMode: StreamSourceMode,
         transport: Transport,
         hosts: List<String>,
         usb: String?,
         btAddress: String?,
         requestedRate: Int
     ) {
-        val requestedCodec = if (transport == Transport.BLUETOOTH &&
-            (Bus.codec == CodecMode.PCM || Bus.codec == CodecMode.FLAC)
-        ) {
-            CodecMode.OPUS
-        } else {
-            Bus.codec
-        }
-        val wantFloat = requestedCodec == CodecMode.PCM && Bus.bitDepth == 32
-        val want24Bit = requestedCodec == CodecMode.PCM && Bus.bitDepth == 24
-        val effectiveReqRate = when {
-            requestedCodec == CodecMode.OPUS && requestedRate !in listOf(16000, 24000, 48000) -> 48000
-            requestedCodec == CodecMode.AAC && requestedRate > 48000 -> 48000
-            else -> requestedRate
-        }
+        val extSource = DacItEngine.externalPcmSource
+        val isLocalPlayer = sourceMode == StreamSourceMode.LocalPlayer && extSource == null
 
-        val (rec, rate, recEncoding) = createCaptureRecord(
-            mp,
-            effectiveReqRate,
-            wantFloat = wantFloat,
-            want24Bit = want24Bit,
-            use24BitFloatFallback = false
-        )
-
+        var rate: Int
+        var rec: AudioRecord? = null
+        var recEncoding = AudioFormat.ENCODING_PCM_16BIT
+        val requestedCodec: CodecMode
+        val wireEncoding: Int
         var encoder: AudioStreamEncoder? = null
-        val wireEncoding = when (requestedCodec) {
-            CodecMode.PCM -> when {
-                wantFloat -> ENC_PCM_FLOAT
-                want24Bit -> ENC_PCM_24
-                else -> ENC_PCM_16
+
+        when {
+            extSource != null -> {
+                requestedCodec = if (transport == Transport.BLUETOOTH) CodecMode.OPUS else CodecMode.PCM
+                rate = if (requestedCodec == CodecMode.OPUS && extSource.sampleRateHz !in listOf(16000, 24000, 48000)) 48000
+                else extSource.sampleRateHz.coerceIn(16000, 192000)
+                wireEncoding = when {
+                    requestedCodec == CodecMode.OPUS -> {
+                        encoder = AudioStreamEncoder(CodecMode.OPUS, rate, 2, Bus.codecBitrate)
+                        encoder.encodingCode
+                    }
+                    extSource.bitDepth == 32 -> ENC_PCM_FLOAT
+                    extSource.bitDepth == 24 -> ENC_PCM_24
+                    else -> ENC_PCM_16
+                }
+            }
+            isLocalPlayer -> {
+                val (localRate, localDepth, localCodec) = LocalPlayerEngine.desiredStreamFormat()
+                requestedCodec = localCodec
+                rate = if (requestedCodec == CodecMode.OPUS && localRate !in listOf(16000, 24000, 48000)) 48000 else localRate
+                wireEncoding = when (requestedCodec) {
+                    CodecMode.PCM -> when (localDepth) {
+                        32 -> ENC_PCM_FLOAT
+                        24 -> ENC_PCM_24
+                        else -> ENC_PCM_16
+                    }
+                    else -> {
+                        encoder = AudioStreamEncoder(requestedCodec, rate, 2, Bus.codecBitrate)
+                        encoder.encodingCode
+                    }
+                }
             }
             else -> {
-                encoder = AudioStreamEncoder(requestedCodec, rate, 2, Bus.codecBitrate)
-                encoder.encodingCode
+                requestedCodec = if (transport == Transport.BLUETOOTH &&
+                    (Bus.codec == CodecMode.PCM || Bus.codec == CodecMode.FLAC)
+                ) {
+                    CodecMode.OPUS
+                } else {
+                    Bus.codec
+                }
+                val wantFloat = requestedCodec == CodecMode.PCM && Bus.bitDepth == 32
+                val want24Bit = requestedCodec == CodecMode.PCM && Bus.bitDepth == 24
+                val effectiveReqRate = when {
+                    requestedCodec == CodecMode.OPUS && requestedRate !in listOf(16000, 24000, 48000) -> 48000
+                    requestedCodec == CodecMode.AAC && requestedRate > 48000 -> 48000
+                    else -> requestedRate
+                }
+                val triple = createCaptureRecord(
+                    mp ?: throw IOException("Missing capture projection"),
+                    effectiveReqRate,
+                    wantFloat = wantFloat,
+                    want24Bit = want24Bit,
+                    use24BitFloatFallback = false
+                )
+                rec = triple.first
+                rate = triple.second
+                recEncoding = triple.third
+                wireEncoding = when (requestedCodec) {
+                    CodecMode.PCM -> when {
+                        wantFloat -> ENC_PCM_FLOAT
+                        want24Bit -> ENC_PCM_24
+                        else -> ENC_PCM_16
+                    }
+                    else -> {
+                        encoder = AudioStreamEncoder(requestedCodec, rate, 2, Bus.codecBitrate)
+                        encoder.encodingCode
+                    }
+                }
             }
         }
 
@@ -391,11 +563,12 @@ class SenderService : Service() {
             onRemoteCommand = { cmd -> handleCommand(cmd) },
             onRemoteShutdown = { _ ->
                 if ((fanout?.sinkCount() ?: 0) <= 1) {
-                    Bus.txStatus = "DAP stopped. Stopping."
+                    Bus.txStatus = "Receiver stopped. Stopping."
                     running = false
                     stopSelf()
                 }
-            }
+            },
+            onExtFrame = { _, type, payload -> handleExtFrame(type, payload) }
         )
         fanout = fo
 
@@ -410,7 +583,7 @@ class SenderService : Service() {
                     fo.addSink("USB", headerBytes, mux.audioOut, mux.cmdOut, rawOut, null, usbIn, null)
                 }
                 Transport.BLUETOOTH -> {
-                    val addr = btAddress?.takeIf { it.isNotBlank() } ?: throw IOException("No Bluetooth DAP selected")
+                    val addr = btAddress?.takeIf { it.isNotBlank() } ?: throw IOException("No Bluetooth Receiver selected")
                     val sock: BluetoothSocket = BluetoothSppHelper.connectClient(this, addr)
                     val rawOut = sock.outputStream
                     val btIn = sock.inputStream
@@ -468,34 +641,136 @@ class SenderService : Service() {
                 else -> "16-bit PCM"
             }
             val protoTag = if (useUdp) "UDP" else transport.name
+            val modeSuffix = if (isLocalPlayer || extSource != null) " · Bit-Perfect Player" else ""
             baseTxStatus = when (transport) {
-                Transport.USB -> "Streaming ($codecName) over USB"
-                Transport.BLUETOOTH -> "Streaming ($codecName) over Bluetooth"
-                Transport.HOTSPOT -> "Streaming ($codecName) over hotspot (${if (useUdp) "UDP" else "TCP"})"
-                else -> if (fo.sinkCount() > 1) "Streaming ($codecName · $protoTag) to ${fo.sinkCount()} DAPs"
-                else "Streaming ($codecName · $protoTag) to ${hosts.firstOrNull().orEmpty()}"
+                Transport.USB -> "Streaming ($codecName$modeSuffix) over USB"
+                Transport.BLUETOOTH -> "Streaming ($codecName$modeSuffix) over Bluetooth"
+                Transport.HOTSPOT -> "Streaming ($codecName$modeSuffix) over hotspot (${if (useUdp) "UDP" else "TCP"})"
+                else -> if (fo.sinkCount() > 1) "Streaming ($codecName · $protoTag$modeSuffix) to ${fo.sinkCount()} Receivers"
+                else "Streaming ($codecName · $protoTag$modeSuffix) to ${hosts.firstOrNull().orEmpty()}"
+            }
+            Bus.txConnectedTransport = transport
+            Bus.txConnectedDetail = when (transport) {
+                Transport.USB -> "USB Cable"
+                Transport.BLUETOOTH -> Bus.btTargetName.ifBlank { btAddress.orEmpty() }
+                Transport.HOTSPOT -> Bus.hotspotHost
+                else -> if (fo.sinkCount() > 1) "${fo.sinkCount()} Receivers" else hosts.firstOrNull().orEmpty()
             }
 
-            val playingNow = MediaControlListener.isCurrentlyPlaying(this)
-            if (playingNow != null) {
-                lastTxDetail = if (playingNow) "Source playing" else "Source paused"
-                Bus.txStatus = "$baseTxStatus · $lastTxDetail"
-                fo.broadcastStateByte(if (playingNow) CMD_STATE_PLAYING else CMD_STATE_PAUSED)
-            } else {
-                lastTxDetail = ""
+            if (isLocalPlayer) {
                 Bus.txStatus = baseTxStatus
+                updateNotification(force = true)
+                LocalPlayerEngine.pumpQueueAudio(
+                    ctx = this,
+                    streamRate = rate,
+                    wireEncoding = wireEncoding,
+                    encoder = encoder,
+                    fo = fo,
+                    isAlive = { running && !destroying },
+                    onStatusLine = { line ->
+                        Bus.senderInfo = "${formatRateKHz(rate)} · $codecName · $line"
+                        updateTxStatus(line)
+                    }
+                )
+            } else if (extSource != null) {
+                Bus.txStatus = baseTxStatus
+                updateNotification(force = true)
+                pumpExternalSource(extSource, rate, wireEncoding, encoder, fo, codecName, protoTag)
+            } else {
+                val snapPair = MediaControlListener.snapshotActiveMeta(this)
+                if (snapPair != null) {
+                    TelemetryStore.publishTxNowPlaying(snapPair.first)
+                    fo.broadcastNowPlaying(snapPair.first, snapPair.second)
+                }
+                val playingNow = MediaControlListener.isCurrentlyPlaying(this)
+                if (playingNow != null) {
+                    lastTxDetail = if (playingNow) "Source playing" else "Source paused"
+                    Bus.txStatus = "$baseTxStatus · $lastTxDetail"
+                    fo.broadcastStateByte(if (playingNow) CMD_STATE_PLAYING else CMD_STATE_PAUSED)
+                } else {
+                    lastTxDetail = ""
+                    Bus.txStatus = baseTxStatus
+                }
+                updateNotification(force = true)
+                pumpCapturedAudio(rec!!, recEncoding, rate, wireEncoding, encoder, fo, codecName, protoTag)
             }
-
-            pumpCapturedAudio(rec, recEncoding, rate, wireEncoding, encoder, fo, codecName, protoTag)
         } finally {
+            Bus.txConnectedTransport = null
+            Bus.txConnectedDetail = ""
             encoder?.close()
             fo.closeAll(sendShutdown = false)
             fanout = null
-            Bus.txLevel = 0f
-            Bus.txKbps = 0
-            Bus.txWaveform = FloatArray(32)
-            try { rec.stop() } catch (_: Exception) {}
-            try { rec.release() } catch (_: Exception) {}
+            TelemetryStore.resetTx()
+            try { rec?.stop() } catch (_: Exception) {}
+            try { rec?.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun pumpExternalSource(
+        ext: PcmAudioSource,
+        rate: Int,
+        wireEncoding: Int,
+        encoder: AudioStreamEncoder?,
+        fo: SenderFanout,
+        codecName: String,
+        protoTag: String
+    ) {
+        val bps = when (ext.bitDepth) {
+            32 -> 4
+            24 -> 3
+            else -> 2
+        }
+        val chunkBytes = (rate / 100) * ext.channelCount.coerceIn(1, 2) * bps
+        val buf = ByteArray(chunkBytes)
+        var lastKbpsMs = System.currentTimeMillis()
+        var bytesSince = 0L
+        var ptsUs = 0L
+        var lastWaveNs = 0L
+
+        while (running && !destroying && fo.sinkCount() > 0) {
+            if (Bus.txPaused) {
+                TelemetryStore.updateTx(level = 0f, kbps = 0, waveform = FloatArray(32))
+                try { Thread.sleep(40) } catch (_: InterruptedException) { break }
+                continue
+            }
+            val n = ext.readNextPcmChunk(buf, chunkBytes)
+            if (n < 0) break
+            if (n == 0) {
+                try { Thread.sleep(5) } catch (_: InterruptedException) { break }
+                continue
+            }
+            if (encoder != null) {
+                encoder.encodePcm16(buf, n, ptsUs) { pkt ->
+                    fo.broadcastAudio(pkt, pkt.size)
+                    bytesSince += pkt.size
+                }
+                ptsUs += (n / (2 * ext.channelCount.coerceIn(1, 2))) * 1_000_000L / rate
+            } else {
+                fo.broadcastAudio(buf, n)
+                bytesSince += n
+            }
+            val nowNs = System.nanoTime()
+            if (nowNs - lastWaveNs >= 45_000_000L) {
+                lastWaveNs = nowNs
+                val peak = when (wireEncoding) {
+                    ENC_PCM_FLOAT -> AudioSamples.peakPcmFloatBytes(buf, n)
+                    ENC_PCM_24 -> AudioSamples.peakPcm24(buf, n)
+                    else -> AudioSamples.peakPcm16(buf, n)
+                }
+                val wave = when (wireEncoding) {
+                    ENC_PCM_FLOAT -> AudioSamples.waveformPcmFloatBytes(buf, n)
+                    ENC_PCM_24 -> AudioSamples.waveformPcm24(buf, n)
+                    else -> AudioSamples.waveformPcm16(buf, n)
+                }
+                TelemetryStore.updateTx(level = peak, info = "${formatRateKHz(rate)} · $codecName · $protoTag", waveform = wave)
+            }
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastKbpsMs >= 500L) {
+                val elapsed = (nowMs - lastKbpsMs).coerceAtLeast(1L)
+                TelemetryStore.updateTx(kbps = ((bytesSince * 8L) / elapsed).toInt())
+                bytesSince = 0L
+                lastKbpsMs = nowMs
+            }
         }
     }
 
@@ -536,15 +811,15 @@ class SenderService : Service() {
         var totalBytes = 0L
         var bytesSinceKbps = 0L
         var lastKbpsMs = System.currentTimeMillis()
+        var lastMetaMs = 0L
         var ptsUs = 0L
         var wasPaused = false
+        var smoothedLevel = 0f
 
         while (running && !destroying && fo.sinkCount() > 0) {
             if (Bus.txPaused) {
                 wasPaused = true
-                Bus.txLevel = 0f
-                Bus.txKbps = 0
-                Bus.txWaveform = FloatArray(32)
+                TelemetryStore.updateTx(level = 0f, kbps = 0, waveform = FloatArray(32))
                 try { Thread.sleep(50) } catch (_: InterruptedException) { break }
                 continue
             }
@@ -580,16 +855,19 @@ class SenderService : Service() {
                     lastData = now
                     if (now - lastVu > 45_000_000L) {
                         lastVu = now
-                        Bus.txLevel = Bus.txLevel * 0.5f + AudioSamples.peakFloat(floatBuf, samples) * 0.5f
-                        Bus.txWaveform = AudioSamples.waveformFloat(floatBuf, samples)
+                        smoothedLevel = smoothedLevel * 0.5f + AudioSamples.peakFloat(floatBuf, samples) * 0.5f
+                        TelemetryStore.updateTx(
+                            level = smoothedLevel,
+                            waveform = AudioSamples.waveformFloat(floatBuf, samples)
+                        )
                     }
                 } else if (now - lastData > 250_000_000L && now - lastSilence >= 10_000_000L) {
                     fo.broadcastAudio(silenceBytes, silenceBytes.size)
                     totalBytes += silenceBytes.size
                     bytesSinceKbps += silenceBytes.size
                     lastSilence = now
-                    Bus.txLevel *= 0.7f
-                    Bus.txWaveform = FloatArray(32)
+                    smoothedLevel *= 0.7f
+                    TelemetryStore.updateTx(level = smoothedLevel, waveform = FloatArray(32))
                 } else try { Thread.sleep(1) } catch (_: InterruptedException) { break }
             } else {
                 val n = try { rec.read(pcmBytes, 0, pcmBytes.size, AudioRecord.READ_NON_BLOCKING) } catch (_: Throwable) { -1 }
@@ -615,12 +893,13 @@ class SenderService : Service() {
                         } else {
                             AudioSamples.peakPcm16(pcmBytes, n)
                         }
-                        Bus.txLevel = Bus.txLevel * 0.5f + peak * 0.5f
-                        Bus.txWaveform = if (recEncoding == AudioFormat.ENCODING_PCM_24BIT_PACKED) {
+                        smoothedLevel = smoothedLevel * 0.5f + peak * 0.5f
+                        val wave = if (recEncoding == AudioFormat.ENCODING_PCM_24BIT_PACKED) {
                             AudioSamples.waveformPcm24(pcmBytes, n)
                         } else {
                             AudioSamples.waveformPcm16(pcmBytes, n)
                         }
+                        TelemetryStore.updateTx(level = smoothedLevel, waveform = wave)
                     }
                 } else if (now - lastData > 250_000_000L && now - lastSilence >= 10_000_000L) {
                     if (encoder != null) {
@@ -637,15 +916,15 @@ class SenderService : Service() {
                         bytesSinceKbps += silenceBytes.size
                     }
                     lastSilence = now
-                    Bus.txLevel *= 0.7f
-                    Bus.txWaveform = FloatArray(32)
+                    smoothedLevel *= 0.7f
+                    TelemetryStore.updateTx(level = smoothedLevel, waveform = FloatArray(32))
                 } else try { Thread.sleep(1) } catch (_: InterruptedException) { break }
             }
 
             val nowMs = System.currentTimeMillis()
             if (nowMs - lastKbpsMs >= 500L) {
                 val elapsed = (nowMs - lastKbpsMs).coerceAtLeast(1L)
-                Bus.txKbps = ((bytesSinceKbps * 8L) / elapsed).toInt()
+                TelemetryStore.updateTx(kbps = ((bytesSinceKbps * 8L) / elapsed).toInt())
                 bytesSinceKbps = 0L
                 lastKbpsMs = nowMs
             }
@@ -653,13 +932,87 @@ class SenderService : Service() {
             if (now - lastInfo > 1_000_000_000L) {
                 lastInfo = now
                 val kb = totalBytes / 1024
-                Bus.senderInfo = "${formatRateKHz(rate)} · $codecName · $protoTag · $kb KiB"
+                val line = "${formatRateKHz(rate)} · $codecName · $protoTag · $kb KiB"
+                Bus.senderInfo = line
+                TelemetryStore.updateTx(info = line)
+            }
+
+            if (nowMs - lastMetaMs >= 1500L) {
+                lastMetaMs = nowMs
+                val pair = MediaControlListener.snapshotActiveMeta(this)
+                if (pair != null) {
+                    TelemetryStore.publishTxNowPlaying(pair.first)
+                    fo.broadcastNowPlaying(pair.first, pair.second)
+                }
+            }
+        }
+    }
+
+    private fun handleExtFrame(type: Int, payload: ByteArray) {
+        if (type == EXT_SEEK_POS) {
+            val posMs = ControlEnvelope.decodeSeekPos(payload) ?: return
+            val ext = DacItEngine.externalPcmSource
+            when {
+                activeSourceMode == StreamSourceMode.LocalPlayer && ext == null -> {
+                    LocalPlayerEngine.seekToMs(posMs)
+                    updateTxStatus("Seek ${posMs / 1000}s")
+                }
+                ext != null -> {
+                    ext.seekToMs(posMs)
+                    updateTxStatus("Seek ${posMs / 1000}s")
+                }
+                else -> {
+                    val res = runCatching { MediaControlListener.seekToPositionMs(this, posMs) }.getOrDefault("error")
+                    updateTxStatus("Seek ${posMs / 1000}s ($res)")
+                }
             }
         }
     }
 
     private fun handleCommand(cmd: Int) {
         try {
+            if (activeSourceMode == StreamSourceMode.LocalPlayer && DacItEngine.externalPcmSource == null) {
+                when {
+                    cmd == CMD_PLAY -> {
+                        LocalPlayerEngine.playing = true
+                        fanout?.broadcastStateByte(CMD_STATE_PLAYING)
+                        updateTxStatus("Player resumed")
+                    }
+                    cmd == CMD_PAUSE -> {
+                        LocalPlayerEngine.playing = false
+                        fanout?.broadcastStateByte(CMD_STATE_PAUSED)
+                        updateTxStatus("Player paused")
+                    }
+                    cmd == CMD_NEXT -> {
+                        LocalPlayerEngine.skipNext()
+                        fanout?.broadcastStateByte(CMD_STATE_NEXT)
+                        updateTxStatus("Player skipped next")
+                    }
+                    cmd == CMD_PREV -> {
+                        LocalPlayerEngine.skipPrev()
+                        fanout?.broadcastStateByte(CMD_STATE_PREV)
+                        updateTxStatus("Player skipped previous")
+                    }
+                    cmd == CMD_SEEK_FWD -> {
+                        LocalPlayerEngine.seekRelativeSec(Bus.seekStepSec)
+                        updateTxStatus("Player seek +${Bus.seekStepSec}s")
+                    }
+                    cmd == CMD_SEEK_BACK -> {
+                        LocalPlayerEngine.seekRelativeSec(-Bus.seekStepSec)
+                        updateTxStatus("Player seek −${Bus.seekStepSec}s")
+                    }
+                    decodeSeekStepCmd(cmd) != null -> {
+                        val (fwd, sec) = decodeSeekStepCmd(cmd)!!
+                        LocalPlayerEngine.seekRelativeSec(if (fwd) sec else -sec)
+                        updateTxStatus("Player seek ${if (fwd) "+" else "−"}${sec}s")
+                    }
+                    cmd == CMD_VOL_UP || cmd == CMD_VOL_DOWN -> {
+                        adjustSenderVolume(cmd)
+                    }
+                }
+                return
+            }
+
             when (cmd) {
                 CMD_PLAY -> {
                     val res = runCatching { MediaControlListener.play(this) }.getOrDefault("error")
@@ -701,18 +1054,49 @@ class SenderService : Service() {
                         fanout?.broadcastStateByte(CMD_STATE_PREV)
                     }
                 }
-                CMD_VOL_UP, CMD_VOL_DOWN -> {
-                    val am = getSystemService(AudioManager::class.java)
-                    if (Bus.mute && Bus.muteMode != MuteMode.SessionOnly) {
-                        updateTxStatus("Remote volume ignored (mute active)")
+                CMD_VOL_UP, CMD_VOL_DOWN -> adjustSenderVolume(cmd)
+                CMD_SEEK_FWD, CMD_SEEK_BACK -> {
+                    val fwd = cmd == CMD_SEEK_FWD
+                    val res = runCatching { MediaControlListener.seek(this, fwd, null) }.getOrDefault("error")
+                    if (res == "no controller" || res == "error") {
+                        updateTxStatus("No active media player")
+                        fanout?.broadcastStateByte(CMD_STATE_NOCONTROL)
                     } else {
-                        val dir = if (cmd == CMD_VOL_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
-                        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
-                        updateTxStatus("Source volume ${am.getStreamVolume(AudioManager.STREAM_MUSIC)}/${am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}")
+                        updateTxStatus("Seek ${if (fwd) "+" else "−"}${Bus.seekStepSec}s ($res)")
+                    }
+                }
+                CMD_SEEK_END -> {
+                    MediaControlListener.endSeekSession()
+                    updateTxStatus(lastTxDetail.ifBlank { "Ready" })
+                }
+                else -> {
+                    val decoded = decodeSeekStepCmd(cmd)
+                    if (decoded != null) {
+                        val (fwd, sec) = decoded
+                        val res = runCatching { MediaControlListener.seek(this, fwd, sec) }.getOrDefault("error")
+                        if (res == "no controller" || res == "error") {
+                            updateTxStatus("No active media player")
+                            fanout?.broadcastStateByte(CMD_STATE_NOCONTROL)
+                        } else {
+                            updateTxStatus("Seek ${if (fwd) "+" else "−"}${sec}s ($res)")
+                        }
                     }
                 }
             }
         } catch (t: Throwable) { logCrash(this, t) }
+    }
+
+    private fun adjustSenderVolume(cmd: Int) {
+        val am = getSystemService(AudioManager::class.java)
+        val systemMuted = Bus.mute &&
+            (Bus.muteMode == MuteMode.SessionAndMinVol || Bus.muteMode == MuteMode.StrictZero)
+        if (systemMuted) {
+            updateTxStatus("Remote volume ignored (mute active)")
+        } else {
+            val dir = if (cmd == CMD_VOL_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
+            updateTxStatus("Source volume ${am.getStreamVolume(AudioManager.STREAM_MUSIC)}/${am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}")
+        }
     }
 
     override fun onDestroy() {
@@ -720,13 +1104,15 @@ class SenderService : Service() {
         destroying = true
         activeInstance = null
         running = false
+        LocalPlayerEngine.onMetadataBroadcast = null
         Bus.txOn = false
         Bus.txPaused = false
-        Bus.txLevel = 0f
-        Bus.txKbps = 0
-        Bus.txWaveform = FloatArray(32)
+        Bus.txConnectedTransport = null
+        Bus.txConnectedDetail = ""
         Bus.senderInfo = ""
         Bus.senderCommandSink = null
+        Bus.senderExtSink = null
+        TelemetryStore.resetTx()
         fanout?.closeAll(sendShutdown = true)
         fanout = null
         try { unregisterReceiver(sessionReceiver) } catch (_: Exception) {}
@@ -737,7 +1123,7 @@ class SenderService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        try { Bus.senderCommandSink = null } catch (_: Throwable) {}
+        try { Bus.senderCommandSink = null; Bus.senderExtSink = null } catch (_: Throwable) {}
         try { muteController.stop() } catch (_: Throwable) {}
         try { super.onTaskRemoved(rootIntent) } catch (_: Throwable) {}
     }

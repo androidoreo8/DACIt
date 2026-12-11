@@ -219,7 +219,7 @@ fun RenameSavedReceiverDialog(
                     onValueChange = { name = it },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Nickname (e.g. Hiby R4)") }
+                    label = { Text("Nickname (e.g. Living Room Receiver)") }
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {

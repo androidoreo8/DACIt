@@ -7,8 +7,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.Parcelable
 import androidx.compose.runtime.*
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
@@ -46,12 +50,87 @@ const val CMD_STATE_PAUSED = 0x0B
 const val CMD_STATE_NOCONTROL = 0x0C
 const val CMD_STATE_NEXT = 0x0D
 const val CMD_STATE_PREV = 0x0E
+const val CMD_SEEK_FWD = 0x0F
+const val CMD_SEEK_BACK = 0x10
+const val CMD_SEEK_END = 0x11
+
+fun encodeSeekStepCmd(forward: Boolean, stepSec: Int): Int {
+    val clamped = stepSec.coerceIn(1, 60)
+    return (if (forward) 0x20 else 0x60) + clamped
+}
+
+fun decodeSeekStepCmd(cmd: Int): Pair<Boolean, Int>? = when (cmd) {
+    in 0x21..0x5C -> true to (cmd - 0x20)
+    in 0x61..0x9C -> false to (cmd - 0x60)
+    else -> null
+}
+
+fun isSeekCmd(cmd: Int): Boolean =
+    cmd == CMD_SEEK_FWD || cmd == CMD_SEEK_BACK || cmd == CMD_SEEK_END || decodeSeekStepCmd(cmd) != null
 
 enum class Transport { USB, NETWORK, DIRECT, HOTSPOT, BLUETOOTH }
 enum class RemapMode { Off, MediaOnly, All }
 enum class CodecMode { PCM, FLAC, OPUS, AAC }
-enum class MuteMode { SessionAndMinVol, SessionOnly, StrictZero }
+enum class MuteMode { SessionAndMinVol, SessionOnly, StrictZeroSessionOnly, StrictZero }
 enum class BufferMode { Auto, UltraLow, Custom }
+enum class SeekProtocol { Auto, SeekTo, TransportFF, MediaKey }
+enum class EqMode { GEQ_32, PEQ }
+enum class StreamSourceMode { SystemAudio, LocalPlayer }
+enum class RepeatMode { Off, All, One }
+
+data class PeqFilterSpec(
+    val enabled: Boolean = true,
+    val type: String = "PK", // PK, LSC, HSC
+    val fcHz: Float = 1000f,
+    val gainDb: Float = 0f,
+    val q: Float = 1.41f
+)
+
+data class DacDspProfile(
+    val eqEnabled: Boolean = false,
+    val eqMode: EqMode = EqMode.PEQ,
+    val preampDb: Float = 0f,
+    val autoHeadroom: Boolean = true,
+    val crossfeedPct: Float = 0f,
+    val geqBandsDb: List<Float> = List(32) { 0f },
+    val peqName: String = "Flat",
+    val peqFilters: List<PeqFilterSpec> = emptyList()
+)
+
+data class PresetProfile(
+    val id: String,
+    val name: String,
+    val transport: Transport,
+    val codec: CodecMode,
+    val sampleRate: Int,
+    val bitDepth: Int,
+    val codecBitrate: Int,
+    val useUdpWireless: Boolean,
+    val target: String,
+    val selectedTargets: List<String>,
+    val hotspotHost: String,
+    val btAddress: String,
+    val btName: String,
+    val mute: Boolean,
+    val muteMode: MuteMode,
+    val sourceMode: StreamSourceMode
+)
+
+data class CalibrationStat(
+    val host: String,
+    val rttMs: Float,
+    val jitterMs: Float,
+    val recommendedDelayMs: Int,
+    val driftPpm: Float
+)
+
+data class OutputDeviceOption(
+    val key: String,
+    val label: String,
+    val typeLabel: String,
+    val isUsbDac: Boolean,
+    val supportsBitPerfect: Boolean
+)
 
 data class SavedReceiver(val name: String, val host: String)
 data class RxSourceUi(
@@ -119,6 +198,7 @@ object Bus {
     var rxWaveform by mutableStateOf(FloatArray(32))
 
     @Volatile var senderCommandSink: ((Int) -> Unit)? = null
+    @Volatile var senderExtSink: ((ByteArray) -> Unit)? = null
     @Volatile var lastNetworkScanMs: Long = 0L
     @Volatile var lastUsbScanMs: Long = 0L
 
@@ -127,6 +207,49 @@ object Bus {
     var rxBootStart by mutableStateOf(false)
     var rxBalance by mutableFloatStateOf(0f)
     var rxMono by mutableStateOf(false)
+
+    var seekExponential by mutableStateOf(false)
+    var seekStepSec by mutableIntStateOf(5)
+    var seekRepeatMs by mutableIntStateOf(500)
+    var seekProtocol by mutableStateOf(SeekProtocol.Auto)
+
+    var rxUsbDacAutoRoute by mutableStateOf(true)
+    var rxOutputDeviceKey by mutableStateOf("auto")
+    var rxUsbDacPauseOnUnplug by mutableStateOf(false)
+    val rxOutputDevices = mutableStateListOf<OutputDeviceOption>()
+    var rxActiveOutputLabel by mutableStateOf("")
+    var rxActiveOutputKey by mutableStateOf("")
+    var rxActiveBitPerfect by mutableStateOf(false)
+
+    var rxDspEnabled by mutableStateOf(false)
+    var rxEqMode by mutableStateOf(EqMode.PEQ)
+    var rxPreampDb by mutableFloatStateOf(0f)
+    var rxAutoHeadroom by mutableStateOf(true)
+    var rxCrossfeedPct by mutableFloatStateOf(0f)
+    val rxGeqBandsDb = mutableStateListOf<Float>().apply { repeat(32) { add(0f) } }
+    val rxPeqFilters = mutableStateListOf<PeqFilterSpec>()
+    var rxPeqProfileName by mutableStateOf("Flat")
+    var rxAutoDacProfile by mutableStateOf(true)
+    @Volatile var rxDspVersion: Int = 0
+
+    var autoReconnectStartup by mutableStateOf(false)
+    var streamSourceMode by mutableStateOf(StreamSourceMode.SystemAudio)
+    val presets = mutableStateListOf<PresetProfile>()
+    var activePresetId by mutableStateOf("")
+    var pinnedTilePresetId by mutableStateOf("")
+    val calibrationStats = mutableStateListOf<CalibrationStat>()
+    var isCalibrating by mutableStateOf(false)
+    var rxDriftPpm by mutableFloatStateOf(0f)
+
+    var rxUsbConnected by mutableStateOf(false)
+    var rxNetClients by mutableIntStateOf(0)
+    var rxHotspotConnected by mutableStateOf(false)
+    var rxBtConnected by mutableStateOf(false)
+    var txConnectedTransport by mutableStateOf<Transport?>(null)
+    var txConnectedDetail by mutableStateOf("")
+    var btAdapterEnabled by mutableStateOf(false)
+    var wantRxOn by mutableStateOf(false)
+    var wantBtOn by mutableStateOf(false)
 
     var hasAudioPerm by mutableStateOf(true)
     var hasNotifPerm by mutableStateOf(true)
@@ -223,8 +346,45 @@ object Prefs {
     private const val KEY_SEL_TARGETS = "selected_targets"
     private const val KEY_DELAYS = "target_delays"
     private const val KEY_NEVER_ASK = "never_ask_notification"
+    private const val KEY_SEEK_EXP = "seek_exponential"
+    private const val KEY_SEEK_STEP = "seek_step_sec"
+    private const val KEY_SEEK_REPEAT = "seek_repeat_ms"
+    private const val KEY_SEEK_PROTO = "seek_protocol"
+    private const val KEY_RX_USB_AUTO = "rx_usb_dac_auto"
+    private const val KEY_RX_OUT_KEY = "rx_output_device_key"
+    private const val KEY_RX_USB_PAUSE = "rx_usb_dac_pause_unplug"
+    private const val KEY_WANT_RX = "want_rx_on"
+    private const val KEY_WANT_BT = "want_bt_on"
+    private const val KEY_AUTO_RECONNECT = "auto_reconnect_startup"
+    private const val KEY_SOURCE_MODE = "stream_source_mode"
+    private const val KEY_DSP_ENABLED = "rx_dsp_enabled"
+    private const val KEY_EQ_MODE = "rx_eq_mode"
+    private const val KEY_PREAMP_DB = "rx_preamp_db"
+    private const val KEY_AUTO_HEADROOM = "rx_auto_headroom"
+    private const val KEY_CROSSFEED_PCT = "rx_crossfeed_pct"
+    private const val KEY_GEQ_BANDS = "rx_geq_bands"
+    private const val KEY_PEQ_NAME = "rx_peq_name"
+    private const val KEY_PEQ_FILTERS = "rx_peq_filters"
+    private const val KEY_AUTO_DAC_PROFILE = "rx_auto_dac_profile"
+    private const val KEY_DAC_PROFILES = "dac_dsp_profiles"
+    private const val KEY_PRESETS = "preset_profiles"
+    private const val KEY_ACTIVE_PRESET = "active_preset_id"
+    private const val KEY_PINNED_TILE_PRESET = "pinned_tile_preset"
+    private const val KEY_PLAYER_QUEUE = "player_queue_uris"
+    private const val KEY_PLAYER_REPEAT = "player_repeat"
+    private const val KEY_PLAYER_SHUFFLE = "player_shuffle"
 
     @Volatile private var loaded = false
+    private val saveHandler = Handler(Looper.getMainLooper())
+    private var pendingSaveRunnable: Runnable? = null
+
+    fun scheduleSave(ctx: Context, delayMs: Long = 300L) {
+        val appCtx = ctx.applicationContext
+        pendingSaveRunnable?.let { saveHandler.removeCallbacks(it) }
+        val r = Runnable { save(appCtx) }
+        pendingSaveRunnable = r
+        saveHandler.postDelayed(r, delayMs)
+    }
 
     fun load(ctx: Context, force: Boolean = false) {
         if (!force && loaded) return
@@ -263,8 +423,7 @@ object Prefs {
         Bus.btTargetName = p.getString(KEY_BT_NAME, "") ?: ""
 
         Bus.savedReceivers.clear()
-        val rawSaved = p.getString(KEY_SAVED_RX, "") ?: ""
-        rawSaved.split("\n").filter { it.isNotBlank() }.forEach { line ->
+        (p.getString(KEY_SAVED_RX, "") ?: "").split("\n").filter { it.isNotBlank() }.forEach { line ->
             val parts = line.split("|", limit = 2)
             if (parts.size == 2 && parts[1].isNotBlank()) {
                 Bus.savedReceivers.add(SavedReceiver(parts[0], parts[1]))
@@ -272,18 +431,51 @@ object Prefs {
         }
 
         Bus.selectedTargets.clear()
-        val rawSel = p.getString(KEY_SEL_TARGETS, "") ?: ""
-        rawSel.split(",").map { it.trim() }.filter { it.isNotBlank() }.forEach {
+        (p.getString(KEY_SEL_TARGETS, "") ?: "").split(",").map { it.trim() }.filter { it.isNotBlank() }.forEach {
             if (!Bus.selectedTargets.contains(it)) Bus.selectedTargets.add(it)
         }
 
         Bus.targetDelays.clear()
-        val rawDelays = p.getString(KEY_DELAYS, "") ?: ""
-        rawDelays.split(",").filter { it.contains("=") }.forEach { item ->
+        (p.getString(KEY_DELAYS, "") ?: "").split(",").filter { it.contains("=") }.forEach { item ->
             val kv = item.split("=", limit = 2)
             val ms = kv[1].toIntOrNull()
             if (kv[0].isNotBlank() && ms != null) Bus.targetDelays[kv[0]] = ms.coerceIn(0, 200)
         }
+
+        Bus.seekExponential = p.getBoolean(KEY_SEEK_EXP, false)
+        Bus.seekStepSec = p.getInt(KEY_SEEK_STEP, 5).coerceIn(1, 30)
+        Bus.seekRepeatMs = p.getInt(KEY_SEEK_REPEAT, 500).coerceIn(50, 1500)
+        Bus.seekProtocol = runCatching { SeekProtocol.valueOf(p.getString(KEY_SEEK_PROTO, "Auto")!!) }
+            .getOrDefault(SeekProtocol.Auto)
+        Bus.rxUsbDacAutoRoute = p.getBoolean(KEY_RX_USB_AUTO, true)
+        Bus.rxOutputDeviceKey = p.getString(KEY_RX_OUT_KEY, "auto") ?: "auto"
+        Bus.rxUsbDacPauseOnUnplug = p.getBoolean(KEY_RX_USB_PAUSE, false)
+        Bus.wantRxOn = p.getBoolean(KEY_WANT_RX, false)
+        Bus.wantBtOn = p.getBoolean(KEY_WANT_BT, false)
+        Bus.autoReconnectStartup = p.getBoolean(KEY_AUTO_RECONNECT, false)
+        Bus.streamSourceMode = runCatching {
+            StreamSourceMode.valueOf(p.getString(KEY_SOURCE_MODE, "SystemAudio")!!)
+        }.getOrDefault(StreamSourceMode.SystemAudio)
+
+        Bus.rxDspEnabled = p.getBoolean(KEY_DSP_ENABLED, false)
+        Bus.rxEqMode = runCatching { EqMode.valueOf(p.getString(KEY_EQ_MODE, "PEQ")!!) }.getOrDefault(EqMode.PEQ)
+        Bus.rxPreampDb = p.getFloat(KEY_PREAMP_DB, 0f).coerceIn(-18f, 6f)
+        Bus.rxAutoHeadroom = p.getBoolean(KEY_AUTO_HEADROOM, true)
+        Bus.rxCrossfeedPct = p.getFloat(KEY_CROSSFEED_PCT, 0f).coerceIn(0f, 100f)
+        val geqRaw = (p.getString(KEY_GEQ_BANDS, "") ?: "").split(",").mapNotNull { it.toFloatOrNull() }
+        for (i in 0 until 32) {
+            Bus.rxGeqBandsDb[i] = geqRaw.getOrElse(i) { 0f }.coerceIn(-12f, 12f)
+        }
+        Bus.rxPeqProfileName = p.getString(KEY_PEQ_NAME, "Flat") ?: "Flat"
+        Bus.rxPeqFilters.clear()
+        Bus.rxPeqFilters.addAll(decodePeqFiltersJson(p.getString(KEY_PEQ_FILTERS, "") ?: ""))
+        Bus.rxAutoDacProfile = p.getBoolean(KEY_AUTO_DAC_PROFILE, true)
+        Bus.rxDspVersion++
+
+        Bus.presets.clear()
+        Bus.presets.addAll(decodePresetsJson(p.getString(KEY_PRESETS, "") ?: ""))
+        Bus.activePresetId = p.getString(KEY_ACTIVE_PRESET, "") ?: ""
+        Bus.pinnedTilePresetId = p.getString(KEY_PINNED_TILE_PRESET, "") ?: ""
     }
 
     fun save(ctx: Context) {
@@ -317,7 +509,215 @@ object Prefs {
         })
         p.putString(KEY_SEL_TARGETS, Bus.selectedTargets.joinToString(","))
         p.putString(KEY_DELAYS, Bus.targetDelays.entries.joinToString(",") { "${it.key}=${it.value}" })
+        p.putBoolean(KEY_SEEK_EXP, Bus.seekExponential)
+        p.putInt(KEY_SEEK_STEP, Bus.seekStepSec)
+        p.putInt(KEY_SEEK_REPEAT, Bus.seekRepeatMs)
+        p.putString(KEY_SEEK_PROTO, Bus.seekProtocol.name)
+        p.putBoolean(KEY_RX_USB_AUTO, Bus.rxUsbDacAutoRoute)
+        p.putString(KEY_RX_OUT_KEY, Bus.rxOutputDeviceKey)
+        p.putBoolean(KEY_RX_USB_PAUSE, Bus.rxUsbDacPauseOnUnplug)
+        p.putBoolean(KEY_WANT_RX, Bus.wantRxOn)
+        p.putBoolean(KEY_WANT_BT, Bus.wantBtOn)
+        p.putBoolean(KEY_AUTO_RECONNECT, Bus.autoReconnectStartup)
+        p.putString(KEY_SOURCE_MODE, Bus.streamSourceMode.name)
+        p.putBoolean(KEY_DSP_ENABLED, Bus.rxDspEnabled)
+        p.putString(KEY_EQ_MODE, Bus.rxEqMode.name)
+        p.putFloat(KEY_PREAMP_DB, Bus.rxPreampDb)
+        p.putBoolean(KEY_AUTO_HEADROOM, Bus.rxAutoHeadroom)
+        p.putFloat(KEY_CROSSFEED_PCT, Bus.rxCrossfeedPct)
+        p.putString(KEY_GEQ_BANDS, Bus.rxGeqBandsDb.joinToString(",") { "%.2f".format(Locale.US, it) })
+        p.putString(KEY_PEQ_NAME, Bus.rxPeqProfileName)
+        p.putString(KEY_PEQ_FILTERS, encodePeqFiltersJson(Bus.rxPeqFilters))
+        p.putBoolean(KEY_AUTO_DAC_PROFILE, Bus.rxAutoDacProfile)
+        p.putString(KEY_PRESETS, encodePresetsJson(Bus.presets))
+        p.putString(KEY_ACTIVE_PRESET, Bus.activePresetId)
+        p.putString(KEY_PINNED_TILE_PRESET, Bus.pinnedTilePresetId)
         p.apply()
+    }
+
+    fun saveDacProfile(ctx: Context, deviceKey: String, profile: DacDspProfile) {
+        if (deviceKey.isBlank()) return
+        val p = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+        val root = runCatching { JSONObject(p.getString(KEY_DAC_PROFILES, "{}") ?: "{}") }.getOrDefault(JSONObject())
+        val obj = JSONObject().apply {
+            put("en", profile.eqEnabled)
+            put("mode", profile.eqMode.name)
+            put("pre", profile.preampDb.toDouble())
+            put("ah", profile.autoHeadroom)
+            put("cf", profile.crossfeedPct.toDouble())
+            put("geq", JSONArray(profile.geqBandsDb))
+            put("name", profile.peqName)
+            put("peq", JSONArray(encodePeqFiltersJson(profile.peqFilters)))
+        }
+        root.put(deviceKey, obj)
+        p.edit().putString(KEY_DAC_PROFILES, root.toString()).apply()
+    }
+
+    fun loadDacProfile(ctx: Context, deviceKey: String): DacDspProfile? {
+        if (deviceKey.isBlank()) return null
+        val p = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+        val root = runCatching { JSONObject(p.getString(KEY_DAC_PROFILES, "{}") ?: "{}") }.getOrNull() ?: return null
+        val obj = root.optJSONObject(deviceKey) ?: return null
+        val geqArr = obj.optJSONArray("geq")
+        val geq = List(32) { idx ->
+            (geqArr?.optDouble(idx, 0.0) ?: 0.0).toFloat().coerceIn(-12f, 12f)
+        }
+        val peqArrStr = obj.optJSONArray("peq")?.toString() ?: "[]"
+        return DacDspProfile(
+            eqEnabled = obj.optBoolean("en", false),
+            eqMode = runCatching { EqMode.valueOf(obj.optString("mode", "PEQ")) }.getOrDefault(EqMode.PEQ),
+            preampDb = obj.optDouble("pre", 0.0).toFloat().coerceIn(-18f, 6f),
+            autoHeadroom = obj.optBoolean("ah", true),
+            crossfeedPct = obj.optDouble("cf", 0.0).toFloat().coerceIn(0f, 100f),
+            geqBandsDb = geq,
+            peqName = obj.optString("name", "Flat"),
+            peqFilters = decodePeqFiltersJson(peqArrStr)
+        )
+    }
+
+    fun savePlayerQueue(ctx: Context, uris: List<String>, repeatMode: RepeatMode, shuffle: Boolean) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_PLAYER_QUEUE, JSONArray(uris).toString())
+            .putString(KEY_PLAYER_REPEAT, repeatMode.name)
+            .putBoolean(KEY_PLAYER_SHUFFLE, shuffle)
+            .apply()
+    }
+
+    fun loadPlayerQueue(ctx: Context): Triple<List<String>, RepeatMode, Boolean> {
+        val p = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+        val arr = runCatching { JSONArray(p.getString(KEY_PLAYER_QUEUE, "[]") ?: "[]") }.getOrNull()
+        val list = ArrayList<String>()
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val u = arr.optString(i, "")
+                if (u.isNotBlank()) list.add(u)
+            }
+        }
+        val rep = runCatching { RepeatMode.valueOf(p.getString(KEY_PLAYER_REPEAT, "Off")!!) }.getOrDefault(RepeatMode.Off)
+        val shuf = p.getBoolean(KEY_PLAYER_SHUFFLE, false)
+        return Triple(list, rep, shuf)
+    }
+
+    private fun encodePeqFiltersJson(list: List<PeqFilterSpec>): String {
+        val arr = JSONArray()
+        for (f in list.take(32)) {
+            arr.put(JSONObject().apply {
+                put("e", f.enabled)
+                put("t", f.type)
+                put("f", f.fcHz.toDouble())
+                put("g", f.gainDb.toDouble())
+                put("q", f.q.toDouble())
+            })
+        }
+        return arr.toString()
+    }
+
+    private fun decodePeqFiltersJson(raw: String): List<PeqFilterSpec> {
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until minOf(arr.length(), 32)) {
+                    val o = arr.getJSONObject(i)
+                    add(
+                        PeqFilterSpec(
+                            enabled = o.optBoolean("e", true),
+                            type = o.optString("t", "PK"),
+                            fcHz = o.optDouble("f", 1000.0).toFloat().coerceIn(10f, 22000f),
+                            gainDb = o.optDouble("g", 0.0).toFloat().coerceIn(-18f, 18f),
+                            q = o.optDouble("q", 1.41).toFloat().coerceIn(0.1f, 12f)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodePresetsJson(list: List<PresetProfile>): String {
+        val arr = JSONArray()
+        for (pr in list) {
+            arr.put(JSONObject().apply {
+                put("id", pr.id)
+                put("name", pr.name)
+                put("tr", pr.transport.name)
+                put("cd", pr.codec.name)
+                put("sr", pr.sampleRate)
+                put("bd", pr.bitDepth)
+                put("br", pr.codecBitrate)
+                put("udp", pr.useUdpWireless)
+                put("tg", pr.target)
+                put("st", JSONArray(pr.selectedTargets))
+                put("hs", pr.hotspotHost)
+                put("ba", pr.btAddress)
+                put("bn", pr.btName)
+                put("mu", pr.mute)
+                put("mm", pr.muteMode.name)
+                put("sm", pr.sourceMode.name)
+            })
+        }
+        return arr.toString()
+    }
+
+    private fun decodePresetsJson(raw: String): List<PresetProfile> {
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val stArr = o.optJSONArray("st")
+                    val st = buildList {
+                        if (stArr != null) {
+                            for (j in 0 until stArr.length()) {
+                                stArr.optString(j).takeIf { it.isNotBlank() }?.let(::add)
+                            }
+                        }
+                    }
+                    add(
+                        PresetProfile(
+                            id = o.getString("id"),
+                            name = o.getString("name"),
+                            transport = runCatching { Transport.valueOf(o.optString("tr", "NETWORK")) }.getOrDefault(Transport.NETWORK),
+                            codec = runCatching { CodecMode.valueOf(o.optString("cd", "PCM")) }.getOrDefault(CodecMode.PCM),
+                            sampleRate = o.optInt("sr", 48000),
+                            bitDepth = o.optInt("bd", 16),
+                            codecBitrate = o.optInt("br", 160_000),
+                            useUdpWireless = o.optBoolean("udp", false),
+                            target = o.optString("tg", ""),
+                            selectedTargets = st,
+                            hotspotHost = o.optString("hs", ""),
+                            btAddress = o.optString("ba", ""),
+                            btName = o.optString("bn", ""),
+                            mute = o.optBoolean("mu", true),
+                            muteMode = runCatching { MuteMode.valueOf(o.optString("mm", "SessionAndMinVol")) }.getOrDefault(MuteMode.SessionAndMinVol),
+                            sourceMode = runCatching { StreamSourceMode.valueOf(o.optString("sm", "SystemAudio")) }.getOrDefault(StreamSourceMode.SystemAudio)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun applyPreset(ctx: Context, preset: PresetProfile) {
+        Bus.activePresetId = preset.id
+        Bus.transport = preset.transport
+        Bus.codec = preset.codec
+        Bus.sampleRate = preset.sampleRate
+        Bus.bitDepth = preset.bitDepth
+        Bus.codecBitrate = preset.codecBitrate
+        Bus.useUdpWireless = preset.useUdpWireless
+        Bus.target = preset.target
+        Bus.selectedTargets.clear()
+        Bus.selectedTargets.addAll(preset.selectedTargets)
+        Bus.hotspotHost = preset.hotspotHost
+        if (preset.btAddress.isNotBlank()) {
+            Bus.btTargetAddress = preset.btAddress
+            Bus.btTargetName = preset.btName
+        }
+        Bus.mute = preset.mute
+        Bus.muteMode = preset.muteMode
+        Bus.streamSourceMode = preset.sourceMode
+        save(ctx)
     }
 
     fun saveReceiver(ctx: Context, name: String, host: String) {
@@ -342,8 +742,15 @@ object Prefs {
     fun isBootStartEnabled(ctx: Context): Boolean =
         ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getBoolean(KEY_RX_BOOT_START, false)
 
-    fun savedTab(ctx: Context): Int = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getInt(KEY_TAB, 0)
-    fun saveTab(ctx: Context, i: Int) { ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putInt(KEY_TAB, i).apply() }
+    fun savedTab(ctx: Context): Int =
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getInt(KEY_TAB, 0).coerceIn(0, 2)
+
+    fun saveTab(ctx: Context, i: Int) {
+        if (i in 0..2) {
+            ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putInt(KEY_TAB, i).apply()
+        }
+    }
+
     fun neverAsk(ctx: Context): Boolean = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getBoolean(KEY_NEVER_ASK, false)
     fun setNeverAsk(ctx: Context) { ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_NEVER_ASK, true).apply() }
 }

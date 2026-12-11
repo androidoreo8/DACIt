@@ -5,7 +5,7 @@ import android.net.ConnectivityManager
 import java.net.*
 import kotlin.concurrent.thread
 
-/** Finds receivers: UDP broadcast + unicast to every gateway (on USB tether the DAP is the gateway). */
+/** Finds receivers: UDP broadcast + unicast to every gateway (on USB tether the Receiver is the gateway). */
 object Discovery {
     fun scan(ctx: Context, onFound: (String, String) -> Unit) = thread {
         try {

@@ -1,6 +1,6 @@
 # DACIt PC Sender
 
-Stream desktop audio from Windows, macOS, or Linux to DACIt running on your DAP over Wi-Fi, Hotspot, UDP, or USB (`adb forward`).
+Stream desktop audio from Windows, macOS, or Linux to DACIt running on your Receiver device over Wi-Fi, Hotspot, UDP, or USB (`adb forward`).
 
 ## Setup
 
@@ -16,8 +16,8 @@ pip install numpy sounddevice
 
 ## Quick Start
 
-1. Start **Receiver (DAP)** on your DAP (over Wi-Fi or Hotspot).
-2. Run the PC sender (auto-discovers your DAP on the local network):
+1. Start **Receiver** on your receiving device (over Wi-Fi or Hotspot).
+2. Run the PC sender (auto-discovers your Receiver on the local network):
 
 ```bash
 python dacit_pc_sender.py
@@ -37,7 +37,7 @@ python dacit_pc_sender.py --rate 48000 --bits 32f
 
 ## Streaming Over USB Cable (ADB Tunnel)
 
-If your PC and DAP are connected via USB with USB debugging enabled:
+If your PC and Receiver are connected via USB with USB debugging enabled:
 
 ```bash
 adb forward tcp:7345 tcp:7345

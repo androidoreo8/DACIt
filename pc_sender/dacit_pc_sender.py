@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 DACIt PC Sender — Stream desktop/system audio from Windows, macOS, or Linux
-to DACIt Receiver on your DAP over Wi-Fi, Hotspot, UDP, or USB (via adb forward).
+to DACIt Receiver on your receiving device over Wi-Fi, Hotspot, UDP, or USB (via adb forward).
 
 Dependencies (install one or both audio backends + numpy):
     pip install numpy soundcard
@@ -39,7 +39,7 @@ UDP_MAX_PCM_PAYLOAD = 1344
 
 
 def discover_receivers(timeout: float = 1.5) -> List[Tuple[str, str]]:
-    """Broadcast 'DAPDAC?' on DISCO_PORT (7346) and collect responding DAPs."""
+    """Broadcast 'DAPDAC?' on DISCO_PORT (7346) and collect responding Receivers."""
     found = {}
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -251,7 +251,7 @@ def main() -> int:
         print("Scanning local network for DACIt receivers…", flush=True)
         found = discover_receivers()
         if not found:
-            print("No DACIt receiver found. Pass --host <IP> or run Receiver on your DAP.", file=sys.stderr)
+            print("No DACIt receiver found. Pass --host <IP> or run Receiver on your target device.", file=sys.stderr)
             return 1
         for i, (name, ip) in enumerate(found):
             print(f"  [{i}] {name} ({ip})")

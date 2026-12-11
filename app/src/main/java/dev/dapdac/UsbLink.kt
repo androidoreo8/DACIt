@@ -114,7 +114,7 @@ class UsbOut(
     }
     override fun close() { closed = true; c.close() }
 
-    /** Bytes the DAP sends back (media commands). Null if the accessory exposes no IN endpoint. */
+    /** Bytes the Receiver sends back (media commands). Null if the accessory exposes no IN endpoint. */
     fun input(): java.io.InputStream? = epIn?.let { inEp ->
         object : java.io.InputStream() {
             private val tmp = ByteArray(512)
@@ -214,7 +214,8 @@ class FramedDemuxResult(
  */
 fun openFramedOrLegacyStream(
     rawIn: java.io.InputStream,
-    onCommand: (Int) -> Unit
+    onCommand: (Int) -> Unit,
+    onExtFrame: ((Int, ByteArray) -> Unit)? = null
 ): FramedDemuxResult {
     val header16 = ByteArray(16)
     val rawDis = java.io.DataInputStream(rawIn)
@@ -290,8 +291,21 @@ fun openFramedOrLegacyStream(
     }
 
     val demuxThread = thread(name = "usb-framed-demux", isDaemon = true) {
+        var stopRequested = false
+        val cmdParser = ControlStreamParser(
+            onSingleByte = { cmd ->
+                if (cmd == CMD_SHUTDOWN) {
+                    stopRequested = true
+                } else {
+                    try { onCommand(cmd) } catch (_: Throwable) {}
+                }
+            },
+            onExtFrame = { type, extPayload ->
+                try { onExtFrame?.invoke(type, extPayload) } catch (_: Throwable) {}
+            }
+        )
         try {
-            while (!closed.get()) {
+            while (!closed.get() && !stopRequested) {
                 val type = rawDis.readUnsignedByte()
                 val len = rawDis.readInt()
                 if (len < 0 || len > 524_288) break
@@ -308,16 +322,7 @@ fun openFramedOrLegacyStream(
                         }
                     }
                     PKT_CMD -> {
-                        var stop = false
-                        for (b in payload) {
-                            val cmd = b.toInt() and 0xFF
-                            if (cmd == CMD_SHUTDOWN) {
-                                stop = true
-                                break
-                            }
-                            try { onCommand(cmd) } catch (_: Throwable) {}
-                        }
-                        if (stop) break
+                        cmdParser.feedBytes(payload, 0, payload.size)
                     }
                 }
             }

@@ -2,59 +2,60 @@
 
 # DACIt
 
-Turn an Android DAP (digital audio player) or another Android device into a USB and wireless DAC replacement for another Android device.
+Turn an Android phone, tablet, or dedicated audio player into a USB and wireless DAC replacement for another Android device.
 
-- The **DAP** or **receiving device** runs the *Receiver*. Its DAC/AMP plays the audio.
-- The **source device** runs the *Sender*. It captures audio via screen casting/recording permission and streams it to the DAP.
+- The **receiving device** runs the *Receiver*. Its DAC/AMP (or attached USB DAC dongle) plays the audio.
+- The **source device** runs the *Sender*. It captures audio via screen casting/recording permission and streams it to the Receiver.
 
-Works over USB cable, shared Wi-Fi network, USB tethering, Wi-Fi Direct (untested), or a receiver-hosted hotspot.
+Works over USB cable, shared Wi-Fi network, USB tethering, Wi-Fi Direct, Bluetooth SPP, or a receiver-hosted hotspot.
 
 ## Transports
 
 | Transport | Cable? | Router? | Notes |
 |---|---|---|---|
 | **USB cable** | Yes (data cable) | No | Lowest latency. Android Open Accessory (AOA). Source device must act as USB host (OTG). |
-| **Network** | No | Yes (same Wi-Fi or USB tethering) | Plain TCP. Discovery via UDP broadcast + gateway unicast. |
+| **Network** | No | Yes (same Wi-Fi or USB tethering) | Plain TCP or UDP. Discovery via UDP broadcast + gateway unicast. |
 | **Wi-Fi Direct** | No | No | Peer-to-peer Wi-Fi. Android 15+ requires the `WifiNetworkSpecifier` bind included in this app. |
-| **Hotspot** | No | No | Receiver hosts a local-only hotspot. Sender joins it and enters the DAP's IP. A Wi-Fi QR code is shown for easy joining. |
+| **Hotspot** | No | No | Receiver hosts a local-only hotspot. Sender joins it and enters the Receiver's IP. A Wi-Fi QR code is shown for easy joining. |
+| **Bluetooth SPP** | No | No | Streams compressed Opus/AAC over Bluetooth Classic RFCOMM. |
 
 ## Setup
 
 1. Install the APK on **both** devices.
-2. Open the app. The receiving device uses the **Receiver (DAP)** tab. The source device uses the **Sender** tab.
+2. Open the app. The receiving device uses the **Receiver** tab. The source device uses the **Sender** tab. Advanced tuning lives in the **Settings** tab.
 
 ### USB cable
 
-1. DAP: **Start receiver**.
-2. Source device: plug in a data cable, pick the DAP from the USB list, **Start streaming**.
+1. Receiver: **Start receiver**.
+2. Source device: plug in a data cable, pick the Receiver from the USB list, **Start streaming**.
 3. Accept the USB and screen-capture prompts on both devices.
 
 ### Network (Wi-Fi or USB tethering)
 
-1. DAP: enable **USB tethering** or join the same Wi-Fi as the source device.
-2. DAP: **Start receiver**.
-3. Source device: **Network** tab → **Scan for receivers** → pick the DAP → **Start streaming**.
+1. Receiver: enable **USB tethering** or join the same Wi-Fi as the source device.
+2. Receiver: **Start receiver**.
+3. Source device: **Network** chip → **Scan for Receivers** → pick the Receiver → **Start streaming**.
 
 ### Hotspot
 
-1. DAP: **Start hotspot**. The **Hotspot info** card shows IP, SSID, and password.
-2. Source device: **Hotspot** tab.
-   - Option A: tap **Show QR** on the DAP, point the device's **system camera** at it, accept "Join network".
+1. Receiver: **Start hotspot**. The **Hotspot info** card shows IP, SSID, and password.
+2. Source device: **Hotspot** chip.
+   - Option A: tap **Show QR** on the Receiver, point the device's **system camera** at it, accept "Join network".
    - Option B: type SSID and password manually.
-3. Source device: enter the DAP's IP in the **DAP hotspot IP** field, then **Start streaming**.
+3. Source device: enter the Receiver's IP in the **Receiver hotspot IP** field, then **Start streaming**.
 
 ### Wi-Fi Direct
 
-1. DAP: **Listen (Direct)**.
-2. Source device: **Direct** tab → **Start streaming**.
+1. Receiver: **Start receiver**.
+2. Source device: **Network** chip → enter Direct IP or select discovered Receiver → **Start streaming**.
 
 ## Media controls
 
-The DAP's **Media controls** card has transport buttons (⏮ ▶ ⏸ ⏭) and volume buttons (🔊− 🔊+).
+The Receiver's **Media controls** card has transport buttons (⏮ ▶ ⏸ ⏭) and volume buttons (🔊− 🔊+). Tap Prev/Next to skip tracks, or hold Prev/Next (on screen or physical Receiver hardware keys) to seek forward/backward.
 
-- **Transport buttons** require **Notification Access** on the source phone. They control whatever media app is playing (Spotify, Poweramp, YouTube Music, etc.) via the notification listener. Media controls work over every transport (USB uses the cable's return endpoint).
+- **Transport buttons** require **Notification Access** on the source phone. They control whatever media app is playing (Spotify, Poweramp, YouTube Music, Tidal, Qobuz, Apple Music, ReChord, etc.) via the notification listener. Media controls work over every transport (USB uses the cable's return endpoint).
 - **Volume buttons** adjust the source phone's media volume directly. This works over any transport.
-- The DAP's **physical media buttons** are also wired to the transport commands via a `MediaSession`. They work when DACIt is in the foreground.
+- The Receiver's **physical media buttons** are wired via `MediaSession` both in the foreground and in the background when enabled in Settings.
 
 ### Enabling Notification Access
 
@@ -67,13 +68,12 @@ On first launch, DACIt shows a notification access dialog. Because the app was s
 ## Known limitations
 
 - **Android 15 first launch may exit after granting permissions.** The app works on the second launch. This is a known Android 15 quirk with sideloaded apps requesting multiple permissions at once.
-- **Muting the phone also mutes the DAC.** Android's `AudioPlaybackCapture` captures post-volume audio, so volume 0 = silence everywhere. DACIt tries to mute the source app's session directly (via `DynamicsProcessing`), which works for apps that broadcast their session ID — Spotify, Poweramp, YouTube Music, TikTok, and most media apps. Apps that don't broadcast won't be muted. Keep the phone at level 1 minimum as a fallback.
+- **Muting the phone also mutes the DAC.** Android's `AudioPlaybackCapture` captures post-volume audio, so volume 0 = silence everywhere. DACIt tries to mute the source app's session directly (via `DynamicsProcessing`), which works for apps that broadcast their session ID — Spotify, Poweramp, YouTube Music, TikTok, and most media apps. Apps that don't broadcast won't be muted. Keep the phone at level 1 minimum as a fallback, or use **Strict zero (Session)** to hard-silence active sessions without touching system or notification volumes.
 - **USB cable mode needs a data cable.** Charge-only cables fail the AOA handshake.
 - **Wi-Fi Direct may not work on all Android 15+ devices**, depending on the OEM's Wi-Fi stack.
 - **DRM / capture-opt-out apps** produce silence. Android enforces this; not bypassable.
 - **Hotspot credentials can't be customized** on Android 12 and below (system generates them), and the custom-credential API is restricted to system apps on Android 13+.
 - **Notification Access is required for media controls.** Without it, the transport buttons do nothing. Volume still works.
-- **Physical media buttons** only work while DACIt is in the foreground on the DAP.
 
 ## Build
 
@@ -91,12 +91,10 @@ CI builds a debug APK on every push and uploads `DACItV5.apk.zip` as an artifact
 - [x] DynamicsProcessing mute (broadcast-based)
 - [x] Notification Listener media controls
 - [x] Sender-side volume controls
-- [x] Physical media button support
-- [ ] Multiple receivers to sender and vice versa
-- [ ] In-background physical media buttons for DAPs.
-- [ ] Receiver-side remote volume control and mixer for singular and multiple sources.
+- [x] Physical media button support (foreground + background + long-press seek)
+- [x] Receiver USB DAC dongle auto-routing & bit-perfect support
+- [x] Dedicated Settings tab & per-transport connection status badges
 - [x] Underrun counter in receiver status
-- [ ] Media controls to Sender
 
 Claude wholly created the 0.1 and 0.2 versions. Deepseek modified, built, and updated on top of version 0.2 for versions 0.3 and 0.4. I do not take credit for programming or writing any code. I am not a programmer, coding student, or anything similar.
 Forks are very much welcome! Suggestions, complaints, and feedback will not be taken too seriously or urgently, sorry.

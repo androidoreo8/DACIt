@@ -15,6 +15,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
@@ -54,7 +55,7 @@
         </activity>
 
         <service android:name=".ReceiverService" android:foregroundServiceType="mediaPlayback"/>
-        <service android:name=".SenderService" android:foregroundServiceType="mediaProjection"/>
+        <service android:name=".SenderService" android:foregroundServiceType="mediaProjection|mediaPlayback"/>
 
         <receiver
             android:name=".BootReceiver"
@@ -71,6 +72,17 @@
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".DacItTileService"
+            android:exported="true"
+            android:icon="@drawable/duck_foreground"
+            android:label="DACIt"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
         </service>
     </application>

@@ -116,7 +116,7 @@ object WifiDirectHelper {
         init(ctx)
         val m = manager ?: run { Bus.txStatus = "Wi-Fi Direct not supported"; return }
         val c = channel ?: run { Bus.txStatus = "Wi-Fi Direct channel unavailable"; return }
-        Bus.txStatus = "Wi-Fi Direct: discovering DAP…"
+        Bus.txStatus = "Wi-Fi Direct: discovering Receiver…"
         try {
             m.discoverPeers(c, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
@@ -131,7 +131,7 @@ object WifiDirectHelper {
                                     Bus.txStatus = "Wi-Fi Direct: no peers found"
                                     return@requestPeers
                                 }
-                                Bus.txStatus = "Wi-Fi Direct: asking ${dap.deviceName} to connect. Accept the prompt on the DAP."
+                                Bus.txStatus = "Wi-Fi Direct: asking ${dap.deviceName} to connect. Accept the prompt on the Receiver."
                                 val config = WifiP2pConfig().apply {
                                     deviceAddress = dap.deviceAddress
                                     groupOwnerIntent = 15
@@ -178,7 +178,7 @@ object WifiDirectHelper {
                     }
                 }
             }
-            if (!done.get()) Bus.txStatus = "Wi-Fi Direct: timed out. Did the DAP show an invitation prompt?"
+            if (!done.get()) Bus.txStatus = "Wi-Fi Direct: timed out. Did the Receiver show an invitation prompt?"
         }
     }
 }

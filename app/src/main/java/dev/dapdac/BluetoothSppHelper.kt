@@ -20,9 +20,38 @@ object BluetoothSppHelper {
     private fun adapter(ctx: Context): BluetoothAdapter? =
         ctx.getSystemService(BluetoothManager::class.java)?.adapter
 
+    fun isEnabled(ctx: Context): Boolean = adapter(ctx)?.isEnabled == true
+
+    fun syncAdapterState(ctx: Context): Boolean {
+        val enabled = isEnabled(ctx)
+        Bus.btAdapterEnabled = enabled
+        return enabled
+    }
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    fun tryEnableAutomatically(ctx: Context): Boolean {
+        val adp = adapter(ctx) ?: return false
+        if (adp.isEnabled) {
+            Bus.btAdapterEnabled = true
+            return true
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            return false
+        }
+        return try {
+            val ok = adp.enable()
+            if (ok) Bus.btAdapterEnabled = true
+            ok
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun refreshPairedDevices(ctx: Context): Boolean {
         refreshPermissionState(ctx)
+        syncAdapterState(ctx)
         if (!hasBluetoothPermission(ctx)) return false
         val adp = adapter(ctx) ?: return false
         val list = try {
