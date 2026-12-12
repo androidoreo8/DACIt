@@ -1,4 +1,4 @@
-![AI-assisted](https://img.shields.io/badge/AI--assisted-Claude%20Sonnet%205.5%20%2B%20DeepSeek%20%2B%20Gemini%20Hydrogen%204-blueviolet)
+![Fully AI-generated](https://img.shields.io/badge/Fully%20AI--generated-Claude%20Sonnet%205.5%20%2B%20DeepSeek%204.1%20Flash%20%2B%20Google%20Gemini%20Hydrogen%204-blueviolet)
 
 # DACIt (Version 5)
 
@@ -99,6 +99,6 @@ CI builds a debug APK on every push and uploads `DACItV5.apk.zip` as an artifact
 - [x] Volume protection (spike lock/cap, software trim, togglable plug-in HW/SW default volume)
 - [x] Sleep timer, idle auto-stop, and JSON settings/EQ export & import
 
-Claude wholly created the 0.1 and 0.2 versions. DeepSeek modified, built, and updated on top of version 0.2 for versions 0.3 and 0.4. Gemini Hydrogen 4 built Version 5 (final release build before bug reports and suggestions). I do not take credit for programming or writing any code. I am not a programmer, coding student, or anything similar.
+This app is fully AI-generated. Claude Sonnet 5.5 wholly created the 0.1 and 0.2 versions. DeepSeek 4.1 Flash modified, built, and updated on top of version 0.2 for versions 0.3 and 0.4. Google Gemini Hydrogen 4 built Version 5 (final release build before bug reports and suggestions). I do not take credit for programming or writing any code. I am not a programmer, coding student, or anything similar.
 Forks are very much welcome! Suggestions, complaints, and feedback will not be taken too seriously or urgently, sorry.
 If you want to completely copy the source code or assets from this repo, I will not be stopping you, and will not be asking for any kind of credit at all. If anything, feel free! I'd love to see your own implementations and integrations!
