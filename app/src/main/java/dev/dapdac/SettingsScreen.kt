@@ -62,6 +62,27 @@ fun SettingsScreen(act: MainActivity) {
                             modifier = Modifier.testTag("rx_boot_start_switch")
                         )
                     }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Backup & restore", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Exports or restores all Receiver/Sender settings, saved targets, presets, and per-DAC EQ profiles as a .json file.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { act.exportSettingsJson() },
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("settings_export_json_button")
+                            ) { Text("Export JSON", maxLines = 1, softWrap = false) }
+                            OutlinedButton(
+                                onClick = { act.importSettingsJson() },
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("settings_import_json_button")
+                            ) { Text("Import JSON", maxLines = 1, softWrap = false) }
+                        }
+                    }
                 }
             }
         }
@@ -154,6 +175,145 @@ fun SettingsScreen(act: MainActivity) {
                             checked = Bus.rxUsbDacPauseOnUnplug,
                             onCheckedChange = { Bus.rxUsbDacPauseOnUnplug = it },
                             modifier = Modifier.testTag("rx_usb_unplug_pause_switch")
+                        )
+                    }
+                }
+            }
+        }
+
+        item(key = "settings_volume_safety") {
+            DacCard(modifier = Modifier.testTag("settings_volume_safety_card")) {
+                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Volume protection & plug-in defaults", style = MaterialTheme.typography.titleMedium)
+
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Lock volume & cap spikes", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Prevents sudden volume jumps during connection, disconnection, reconnection, and sample-rate switches.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = Bus.rxVolumeLockEnabled,
+                            onCheckedChange = { enabled ->
+                                Bus.rxVolumeLockEnabled = enabled
+                                if (enabled) {
+                                    VolumeSafetyManager.captureCurrentAsAuthorized(act)
+                                }
+                            },
+                            modifier = Modifier.testTag("settings_vol_lock_switch")
+                        )
+                    }
+
+                    AnimatedVisibility(visible = Bus.rxVolumeLockEnabled) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "Max volume ceiling: ${Bus.rxVolumeCapPct}%",
+                                style = MonoMetricStyle
+                            )
+                            Slider(
+                                value = Bus.rxVolumeCapPct.toFloat(),
+                                onValueChange = {
+                                    Bus.rxVolumeCapPct = it.roundToInt().coerceIn(10, 100)
+                                    VolumeSafetyManager.captureCurrentAsAuthorized(act)
+                                },
+                                valueRange = 10f..100f,
+                                modifier = Modifier.testTag("settings_vol_cap_slider")
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Set default volume at plug-in", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Applies a safe starting level only when USB DACs, headphones, or Bluetooth outputs are physically plugged in.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = Bus.rxPlugDefaultVolEnabled,
+                            onCheckedChange = { Bus.rxPlugDefaultVolEnabled = it },
+                            modifier = Modifier.testTag("settings_plug_vol_switch")
+                        )
+                    }
+
+                    AnimatedVisibility(visible = Bus.rxPlugDefaultVolEnabled) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "Default plug-in volume: ${Bus.rxPlugDefaultVolPct}%",
+                                style = MonoMetricStyle
+                            )
+                            Slider(
+                                value = Bus.rxPlugDefaultVolPct.toFloat(),
+                                onValueChange = { Bus.rxPlugDefaultVolPct = it.roundToInt().coerceIn(1, 100) },
+                                valueRange = 1f..100f,
+                                modifier = Modifier.testTag("settings_plug_vol_slider")
+                            )
+                            Text("Volume control method", style = MaterialTheme.typography.labelMedium)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                FilterChip(
+                                    selected = Bus.rxPlugVolMode == VolumeControlMode.AUTO,
+                                    onClick = { Bus.rxPlugVolMode = VolumeControlMode.AUTO },
+                                    modifier = Modifier.testTag("plug_vol_mode_auto_chip"),
+                                    label = { Text("Auto (HW -> SW)", maxLines = 1, softWrap = false) }
+                                )
+                                FilterChip(
+                                    selected = Bus.rxPlugVolMode == VolumeControlMode.HARDWARE,
+                                    onClick = { Bus.rxPlugVolMode = VolumeControlMode.HARDWARE },
+                                    modifier = Modifier.testTag("plug_vol_mode_hw_chip"),
+                                    label = { Text("Hardware / System", maxLines = 1, softWrap = false) }
+                                )
+                                FilterChip(
+                                    selected = Bus.rxPlugVolMode == VolumeControlMode.SOFTWARE,
+                                    onClick = { Bus.rxPlugVolMode = VolumeControlMode.SOFTWARE },
+                                    modifier = Modifier.testTag("plug_vol_mode_sw_chip"),
+                                    label = { Text("Software Trim", maxLines = 1, softWrap = false) }
+                                )
+                            }
+                            if (Bus.rxHardwareVolumeFixed) {
+                                Text(
+                                    "Hardware volume is fixed on this device; Software Trim will be applied automatically.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                if (Bus.rxSoftwareVolumePct >= 100) "Software trim: 100% (Unity)"
+                                else "Software trim: ${Bus.rxSoftwareVolumePct}%",
+                                style = MonoMetricStyle
+                            )
+                            if (Bus.rxSoftwareVolumePct < 100) {
+                                TextButton(
+                                    onClick = { Bus.rxSoftwareVolumePct = 100 },
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("settings_sw_unity_button")
+                                ) { Text("Unity 100%", maxLines = 1, softWrap = false) }
+                            }
+                        }
+                        Slider(
+                            value = Bus.rxSoftwareVolumePct.toFloat(),
+                            onValueChange = { Bus.rxSoftwareVolumePct = it.roundToInt().coerceIn(0, 100) },
+                            valueRange = 0f..100f,
+                            modifier = Modifier.testTag("settings_sw_vol_slider")
                         )
                     }
                 }
@@ -318,6 +478,73 @@ fun SettingsScreen(act: MainActivity) {
             }
         }
 
+        item(key = "settings_local_player") {
+            DacCard(modifier = Modifier.testTag("settings_local_player_card")) {
+                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Local Player rate & loudness", style = MaterialTheme.typography.titleMedium)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Auto per-track sample rate", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Re-negotiates stream sample rate and bit depth automatically when tracks change.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = Bus.localPlayerAutoRate,
+                            onCheckedChange = { Bus.localPlayerAutoRate = it },
+                            modifier = Modifier.testTag("lp_auto_rate_switch")
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Fixed stream rate fallback", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Falls back automatically to fixed Sender rate if a rate switch fails on USB and flags telemetry as resampled.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = Bus.localPlayerFixedFallback,
+                            onCheckedChange = { Bus.localPlayerFixedFallback = it },
+                            modifier = Modifier.testTag("lp_fixed_fallback_switch")
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("ReplayGain normalization", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Reads embedded REPLAYGAIN_TRACK_GAIN tags (disables bit-perfect when scaling audio).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = Bus.localPlayerReplayGain,
+                            onCheckedChange = { Bus.localPlayerReplayGain = it },
+                            modifier = Modifier.testTag("lp_replaygain_switch")
+                        )
+                    }
+                    AnimatedVisibility(visible = Bus.localPlayerReplayGain) {
+                        Column {
+                            Text(
+                                "ReplayGain preamp: ${"%+.1f".format(Bus.localPlayerReplayGainPreampDb)} dB",
+                                style = MonoMetricStyle
+                            )
+                            Slider(
+                                value = Bus.localPlayerReplayGainPreampDb,
+                                onValueChange = { Bus.localPlayerReplayGainPreampDb = it.coerceIn(-12f, 12f) },
+                                valueRange = -12f..12f,
+                                modifier = Modifier.testTag("lp_rg_preamp_slider")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         item(key = "settings_codec") {
             SenderQualityCodecCard()
         }
@@ -404,7 +631,7 @@ fun SettingsScreen(act: MainActivity) {
                             Text("Direct / Bit-Perfect output (USB/HAL)", style = MaterialTheme.typography.titleSmall)
                             Text(
                                 if (Bus.halSupportsBitPerfect) "USB DAC BIT_PERFECT HAL detected. Bypasses mixer when EQ & crossfeed are off."
-                                else "Bypasses float mixer & resampling when EQ & crossfeed are off.",
+                                else "Requests direct HAL path when EQ & crossfeed are off.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -418,18 +645,35 @@ fun SettingsScreen(act: MainActivity) {
 
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text("Auto-set volume to 10% on connect", style = MaterialTheme.typography.titleSmall)
+                            Text("Vendor SRC-Bypass HAL (Android 10–13+)", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                "When off, keeps your Receiver's current volume untouched when a stream starts.",
+                                "For players with firmware sample-rate bypass: packs 24-bit audio into bit-exact 32-bit integers instead of Float PCM.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Switch(
-                            checked = Bus.rxAutoResetVolume,
-                            onCheckedChange = { Bus.rxAutoResetVolume = it },
-                            modifier = Modifier.testTag("rx_auto_volume_switch")
+                            checked = Bus.rxVendorDirectHal,
+                            onCheckedChange = { Bus.rxVendorDirectHal = it },
+                            modifier = Modifier.testTag("rx_vendor_direct_hal_switch")
                         )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Receiver idle silence auto-stop", style = MaterialTheme.typography.titleSmall)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            listOf(0 to "Off", 10 to "10m", 20 to "20m", 30 to "30m").forEach { (mins, lbl) ->
+                                FilterChip(
+                                    selected = Bus.rxIdleStopMinutes == mins,
+                                    onClick = { Bus.rxIdleStopMinutes = mins },
+                                    modifier = Modifier.testTag("rx_idle_stop_${mins}_chip"),
+                                    label = { Text(lbl, maxLines = 1, softWrap = false) }
+                                )
+                            }
+                        }
                     }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))

@@ -12,12 +12,16 @@ import android.graphics.drawable.Icon
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.VolumeProvider
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent
 import java.io.DataInputStream
 import java.io.FileInputStream
@@ -58,12 +62,31 @@ class ReceiverService : Service() {
             instance?.syncVolumeRemap()
         }
 
+        fun setSleepTimer(minutes: Int) {
+            Bus.rxSleepTimerMinutes = minutes.coerceAtLeast(0)
+            Bus.rxSleepDeadlineMs = if (minutes > 0) System.currentTimeMillis() + minutes * 60_000L else 0L
+        }
+
+        fun triggerTestTone(ctx: android.content.Context, channel: Int) {
+            Bus.rxTestToneChannel = channel.coerceIn(0, 2)
+            if (channel != 0) {
+                val svc = instance
+                if (svc != null && Bus.rxOn) {
+                    svc.mixer.ensureTestToneMixer()
+                } else {
+                    val intent = Intent(ctx, ReceiverService::class.java).setAction(ACTION_TEST_TONE)
+                    ctx.startForegroundService(intent)
+                }
+            }
+        }
+
         const val ACTION_PREV = "dev.dapdac.RX_PREV"
         const val ACTION_TOGGLE = "dev.dapdac.RX_TOGGLE"
         const val ACTION_NEXT = "dev.dapdac.RX_NEXT"
         const val ACTION_END = "dev.dapdac.RX_END"
         const val ACTION_BT_START = "dev.dapdac.RX_BT_START"
         const val ACTION_BT_STOP = "dev.dapdac.RX_BT_STOP"
+        const val ACTION_TEST_TONE = "dev.dapdac.RX_TEST_TONE"
     }
 
     @Volatile private var running = false
@@ -84,6 +107,8 @@ class ReceiverService : Service() {
     private val activeBtStreams = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var currentAudioSummary: String = ""
     @Volatile private var lastNotifKey: String = ""
+    private var serviceDeviceCallback: AudioDeviceCallback? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val keyRouter = HardwareMediaKeyRouter(
         onSkip = { fwd -> enqueueCommand(if (fwd) CMD_NEXT else CMD_PREV) },
@@ -127,11 +152,96 @@ class ReceiverService : Service() {
                 }
                 updateNotification(force = true)
             },
-            onUsbDacUnpluggedPause = { enqueueCommand(CMD_PAUSE) }
+            onUsbDacUnpluggedPause = { enqueueCommand(CMD_PAUSE) },
+            onIdleAutoStop = { pauseAndStopReceiver("Idle auto-stop triggered") }
         )
+        thread(name = "rx-sleep-timer", isDaemon = true) {
+            while (!destroying) {
+                try { Thread.sleep(1000L) } catch (_: InterruptedException) { break }
+                val deadline = Bus.rxSleepDeadlineMs
+                if (deadline > 0L && System.currentTimeMillis() >= deadline) {
+                    Bus.rxSleepTimerMinutes = 0
+                    Bus.rxSleepDeadlineMs = 0L
+                    pauseAndStopReceiver("Sleep timer expired")
+                }
+            }
+        }
         ensureMediaSession()
+        VolumeSafetyManager.refreshHardwareCapabilities(this)
+        VolumeSafetyManager.captureCurrentAsAuthorized(this)
         runCatching { AudioHalHelper.inspectOutputHal(this) }
+        registerServiceAudioDeviceCallback()
         BluetoothSppHelper.syncAdapterState(this)
+    }
+
+    private fun registerServiceAudioDeviceCallback() {
+        val am = runCatching { getSystemService(AudioManager::class.java) }.getOrNull() ?: return
+        val cb = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                val hasExternal = addedDevices.any { VolumeSafetyManager.isExternalPluggable(it) }
+                runCatching { AudioHalHelper.inspectOutputHal(this@ReceiverService) }
+                VolumeSafetyManager.refreshHardwareCapabilities(this@ReceiverService)
+                if (hasExternal) {
+                    val target = AudioHalHelper.resolveTargetOutputDevice(this@ReceiverService)
+                        ?: addedDevices.firstOrNull { VolumeSafetyManager.isExternalPluggable(it) }
+                    VolumeSafetyManager.syncRouteAndApplySafety(
+                        ctx = this@ReceiverService,
+                        boundDevice = target,
+                        isPlugEvent = true
+                    )
+                    if (target != null && mixer.sourceCount() == 0) {
+                        Bus.rxActiveOutputKey = AudioHalHelper.deviceKey(target)
+                        Bus.rxActiveOutputLabel = if (AudioHalHelper.isUsbOutputDevice(target)) {
+                            "USB DAC: ${AudioHalHelper.deviceLabel(target)}"
+                        } else {
+                            AudioHalHelper.deviceLabel(target)
+                        }
+                    }
+                }
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                VolumeSafetyManager.onDevicesRemoved(removedDevices)
+                runCatching { AudioHalHelper.inspectOutputHal(this@ReceiverService) }
+                VolumeSafetyManager.refreshHardwareCapabilities(this@ReceiverService)
+                val nextDev = AudioHalHelper.resolveTargetOutputDevice(this@ReceiverService)
+                VolumeSafetyManager.syncRouteAndApplySafety(
+                    ctx = this@ReceiverService,
+                    boundDevice = nextDev,
+                    isPlugEvent = false
+                )
+            }
+        }
+        serviceDeviceCallback = cb
+        am.registerAudioDeviceCallback(cb, mainHandler)
+    }
+
+    private fun pauseAndStopReceiver(note: String) {
+        thread(name = "rx-auto-stop", isDaemon = true) {
+            try {
+                Bus.rxNote = note
+                if (!Bus.rxMediaPaused && commandOutputs.isNotEmpty()) {
+                    val dead = ArrayList<OutputStream>()
+                    synchronized(cmdLock) {
+                        for (co in commandOutputs) {
+                            try {
+                                co.write(CMD_PAUSE)
+                                co.flush()
+                            } catch (_: Throwable) {
+                                dead.add(co)
+                            }
+                        }
+                    }
+                    if (dead.isNotEmpty()) commandOutputs.removeAll(dead.toSet())
+                    Bus.rxMediaPaused = true
+                    try { Thread.sleep(50) } catch (_: InterruptedException) {}
+                }
+            } catch (_: Throwable) {}
+            mainHandler.post {
+                Bus.rxNote = note
+                stopSelf()
+            }
+        }
     }
 
     override fun onBind(i: Intent?) = null
@@ -290,6 +400,11 @@ class ReceiverService : Service() {
                         Bus.rxStatus = "Waiting for a sender…"
                     }
                     updateNotification(force = true)
+                    return START_STICKY
+                }
+                ACTION_TEST_TONE -> {
+                    ensureNetworkListeners()
+                    if (Bus.rxTestToneChannel != 0) mixer.ensureTestToneMixer()
                     return START_STICKY
                 }
                 Intent.ACTION_MEDIA_BUTTON -> {
@@ -623,6 +738,9 @@ class ReceiverService : Service() {
                     }
                 } catch (_: Throwable) {}
             }
+            EXT_SIGNAL_PATH -> {
+                ControlEnvelope.decodeSignalPath(payload)?.let { TelemetryStore.publishRxSignalPath(it) }
+            }
         }
     }
 
@@ -684,8 +802,20 @@ class ReceiverService : Service() {
     private fun adjustReceiverVolume(dir: Int) {
         try {
             val am = getSystemService(AudioManager::class.java)
-            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
-            Bus.rxNote = "Receiver volume: ${am.getStreamVolume(AudioManager.STREAM_MUSIC)}/${am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}"
+            if (am.isVolumeFixed) {
+                val delta = when {
+                    dir > 0 -> 5
+                    dir < 0 -> -5
+                    else -> 0
+                }
+                val cap = if (Bus.rxVolumeLockEnabled) Bus.rxVolumeCapPct else 100
+                Bus.rxSoftwareVolumePct = (Bus.rxSoftwareVolumePct + delta).coerceIn(0, cap)
+                Bus.rxHardwareVolumeFixed = true
+                Bus.rxNote = "Receiver SW volume: ${Bus.rxSoftwareVolumePct}%"
+            } else {
+                val (next, maxIdx) = VolumeSafetyManager.adjustReceiverVolumeSafely(this, dir)
+                Bus.rxNote = "Receiver volume: $next/$maxIdx"
+            }
             refreshRxStatusAndNotification()
         } catch (_: Throwable) {}
     }
@@ -798,6 +928,7 @@ class ReceiverService : Service() {
             running = false
             Bus.rxOn = false; Bus.rxMediaPaused = false; Bus.rxNote = ""; Bus.rxStatus = "Stopped"
             Bus.rxUsbConnected = false; Bus.rxNetClients = 0; Bus.rxHotspotConnected = false; Bus.rxBtConnected = false
+            Bus.rxSleepTimerMinutes = 0; Bus.rxSleepDeadlineMs = 0L; Bus.rxTestToneChannel = 0
             Bus.audioInfo = ""
             TelemetryStore.resetRx()
             currentAudioSummary = ""
@@ -813,6 +944,10 @@ class ReceiverService : Service() {
                 if (commandOutputs.isNotEmpty()) try { Thread.sleep(50) } catch (_: InterruptedException) {}
             } catch (_: Throwable) {}
             closeNetworkAndBtListeners()
+            serviceDeviceCallback?.let { cb ->
+                runCatching { getSystemService(AudioManager::class.java).unregisterAudioDeviceCallback(cb) }
+            }
+            serviceDeviceCallback = null
             powerLocks.release()
             cmdExecutor?.shutdownNow()
             cmdExecutor = null

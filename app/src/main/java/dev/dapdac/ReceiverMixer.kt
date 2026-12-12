@@ -20,14 +20,17 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.roundToInt
-import kotlin.math.tanh
+import kotlin.math.sin
 
 class ReceiverMixer(
     private val ctx: Context,
     private val onStatusChanged: (summary: String) -> Unit,
     private val onAllIdle: () -> Unit,
-    private val onUsbDacUnpluggedPause: (() -> Unit)? = null
+    private val onUsbDacUnpluggedPause: (() -> Unit)? = null,
+    private val onIdleAutoStop: (() -> Unit)? = null
 ) {
     private class SourceSlot(
         val id: String,
@@ -73,17 +76,6 @@ class ReceiverMixer(
         }
         onHeaderReady?.invoke()
 
-        if (sources.isEmpty() && Bus.rxAutoResetVolume) {
-            try {
-                val am = ctx.getSystemService(AudioManager::class.java)
-                val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                val target = maxOf(1, (max * 0.10f).roundToInt())
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
-            } catch (t: Throwable) {
-                logCrash(ctx, t)
-            }
-        }
-
         val encLabel = when (enc) {
             ENC_PCM_24 -> "24-bit PCM"
             ENC_PCM_FLOAT -> "32-bit Float"
@@ -100,10 +92,11 @@ class ReceiverMixer(
         publishSources(force = true)
 
         val dspActive = ReceiverDspEngine.isAnyDspActive()
-        val canUseDirect = Bus.rxDirectHal &&
+        val canUseDirect = (Bus.rxDirectHal || Bus.rxVendorDirectHal) &&
             !dspActive &&
             sources.size == 1 &&
             !directActive &&
+            Bus.rxTestToneChannel == 0 &&
             (enc == ENC_PCM_16 || enc == ENC_PCM_24 || enc == ENC_PCM_FLOAT) &&
             !(Bus.rxSourceMutes[id] ?: false)
 
@@ -237,7 +230,7 @@ class ReceiverMixer(
         val selectedDev = AudioHalHelper.resolveTargetOutputDevice(ctx)
         var bpDevice: AudioDeviceInfo? = null
         var bpAttr: AudioMixerAttributes? = null
-        if (Build.VERSION.SDK_INT >= 34 && enc != ENC_PCM_FLOAT) {
+        if (Build.VERSION.SDK_INT >= 34 && Bus.rxDirectHal && enc != ENC_PCM_FLOAT) {
             val res = AudioHalHelper.tryEnableBitPerfect(am, rate, bitDepth, ch, selectedDev)
             if (res != null) {
                 bpDevice = res.first
@@ -245,27 +238,60 @@ class ReceiverMixer(
             }
         }
         val activeOutputDev = bpDevice ?: selectedDev
+        val liveBitPerfect = AtomicBoolean(bpAttr != null)
+        val mixerAttrListener = if (Build.VERSION.SDK_INT >= 34) {
+            AudioHalHelper.registerMixerAttributesListener(am) { _, dev, attrs ->
+                val isBp = attrs?.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT
+                if (activeOutputDev == null || dev.id == activeOutputDev.id) {
+                    liveBitPerfect.set(isBp)
+                    AudioHalHelper.publishActiveOutput(dev, isBp, ctx)
+                }
+            }
+        } else null
+
+        val preferInt32For24 = enc == ENC_PCM_24 && (
+            Build.VERSION.SDK_INT < 31 ||
+                (!AudioHalHelper.probeDirectHalSupport(rate, 24, ch, useInt32For24Bit = false) &&
+                    AudioHalHelper.probeDirectHalSupport(rate, 24, ch, useInt32For24Bit = true))
+            )
+        val useInt32Packing = enc == ENC_PCM_24 && preferInt32For24 &&
+            (Bus.rxVendorDirectHal || AudioHalHelper.probeDirectHalSupport(rate, 24, ch, useInt32For24Bit = true))
 
         val trackEncoding = when {
             enc == ENC_PCM_FLOAT -> AudioFormat.ENCODING_PCM_FLOAT
+            enc == ENC_PCM_24 && useInt32Packing -> AudioFormat.ENCODING_PCM_32BIT
             enc == ENC_PCM_24 && Build.VERSION.SDK_INT >= 31 -> AudioFormat.ENCODING_PCM_24BIT_PACKED
             enc == ENC_PCM_24 -> AudioFormat.ENCODING_PCM_FLOAT
             else -> AudioFormat.ENCODING_PCM_16BIT
         }
         val minBytes = AudioTrack.getMinBufferSize(rate, mask, trackEncoding)
         val trackFrameBytes = when (trackEncoding) {
-            AudioFormat.ENCODING_PCM_FLOAT -> 4 * ch
+            AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_32BIT -> 4 * ch
             AudioFormat.ENCODING_PCM_24BIT_PACKED -> 3 * ch
             else -> 2 * ch
         }
+        val directHalSupported = AudioHalHelper.probeDirectHalSupport(
+            rate = rate,
+            bitDepth = bitDepth,
+            ch = ch,
+            useInt32For24Bit = (trackEncoding == AudioFormat.ENCODING_PCM_32BIT)
+        )
 
+        val isDucked = AtomicBoolean(false)
         val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
-            ).build()
+            )
+            .setOnAudioFocusChangeListener { change ->
+                when (change) {
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> isDucked.set(true)
+                    AudioManager.AUDIOFOCUS_GAIN -> isDucked.set(false)
+                }
+            }
+            .build()
         var focusOk = false
         try {
             focusOk = am.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
@@ -293,6 +319,8 @@ class ReceiverMixer(
         if (activeOutputDev != null) {
             try { track.preferredDevice = activeOutputDev } catch (_: Throwable) {}
         }
+        runCatching { track.setVolume(0f) }
+        VolumeSafetyManager.syncRouteAndApplySafety(ctx, currentRoutedDev, isPlugEvent = false)
         AudioHalHelper.publishActiveOutput(activeOutputDev, bpAttr != null, ctx)
 
         var lastOutKey = Bus.rxOutputDeviceKey
@@ -301,17 +329,23 @@ class ReceiverMixer(
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
                 AudioHalHelper.inspectOutputHal(ctx)
                 val nextDev = AudioHalHelper.resolveTargetOutputDevice(ctx)
+                val pluggedExternal = addedDevices.any(VolumeSafetyManager::isExternalPluggable)
                 if (nextDev != null && nextDev.id != currentRoutedDev?.id) {
                     currentRoutedDev = nextDev
+                    liveBitPerfect.set(false)
                     try { track.preferredDevice = nextDev } catch (_: Throwable) {}
+                    VolumeSafetyManager.syncRouteAndApplySafety(ctx, nextDev, isPlugEvent = pluggedExternal)
                     AudioHalHelper.publishActiveOutput(nextDev, false, ctx)
                     if (Build.VERSION.SDK_INT >= 34 && AudioHalHelper.isUsbOutputDevice(nextDev)) {
                         directAbortRequested.set(true)
                     }
+                } else if (pluggedExternal) {
+                    VolumeSafetyManager.syncRouteAndApplySafety(ctx, currentRoutedDev ?: nextDev, isPlugEvent = true)
                 }
             }
 
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                VolumeSafetyManager.onDevicesRemoved(removedDevices)
                 val removedIds = removedDevices.map { it.id }.toSet()
                 val lostActiveUsb = currentRoutedDev?.let { it.id in removedIds && AudioHalHelper.isUsbOutputDevice(it) } == true
                 AudioHalHelper.inspectOutputHal(ctx)
@@ -321,14 +355,18 @@ class ReceiverMixer(
                         bpDevice = null
                         bpAttr = null
                     }
+                    liveBitPerfect.set(false)
                     val fallback = AudioHalHelper.resolveTargetOutputDevice(ctx)
                     currentRoutedDev = fallback
                     try { track.preferredDevice = fallback } catch (_: Throwable) {}
+                    VolumeSafetyManager.syncRouteAndApplySafety(ctx, fallback, isPlugEvent = false)
                     AudioHalHelper.publishActiveOutput(fallback, false, ctx)
                     if (Bus.rxUsbDacPauseOnUnplug) {
                         Bus.rxNote = "USB DAC unplugged — paused"
                         onUsbDacUnpluggedPause?.invoke()
                     }
+                } else {
+                    VolumeSafetyManager.enforceLockAndCap(ctx, currentRoutedDev)
                 }
             }
         }
@@ -340,17 +378,53 @@ class ReceiverMixer(
         track.setBufferSizeInFrames(computeBufferFrames(rate, burstFrames, minFrames, track.bufferCapacityInFrames))
 
         fun latencyMs(): Int = (track.bufferSizeInFrames.toLong() * 1000 / rate).toInt()
-        val halTag = if (bpAttr != null) "BIT_PERFECT HAL" else "Direct HAL"
+        fun computeTierAndReason(): Pair<BitPerfectTier, String> {
+            val txPath = TelemetryStore.rxSignalPath.value
+            val outDepthLabel = if (trackEncoding == AudioFormat.ENCODING_PCM_32BIT) "32-bit int" else "$bitDepth-bit"
+            if (txPath.reason.isNotBlank() && !txPath.bitPerfectTx) {
+                return BitPerfectTier.NON_BIT_PERFECT to "Source: ${txPath.reason}"
+            }
+            if (Bus.rxSoftwareVolumePct < 100) {
+                return BitPerfectTier.DIRECT_HAL to "Software gain ${Bus.rxSoftwareVolumePct}% (${formatRateKHz(rate)} / $outDepthLabel)"
+            }
+            if (liveBitPerfect.get()) {
+                return BitPerfectTier.BIT_PERFECT_HAL to "USB BIT_PERFECT HAL (${formatRateKHz(rate)} / $outDepthLabel)"
+            }
+            if ((directHalSupported || Bus.rxVendorDirectHal) && trackEncoding != AudioFormat.ENCODING_PCM_FLOAT) {
+                val label = if (Bus.rxVendorDirectHal) "Vendor SRC-Bypass HAL" else "Direct PCM HAL"
+                return BitPerfectTier.DIRECT_HAL to "$label (${formatRateKHz(rate)} / $outDepthLabel)"
+            }
+            val reason = when {
+                trackEncoding == AudioFormat.ENCODING_PCM_FLOAT -> "Converted to Float PCM for OS mixer"
+                Build.VERSION.SDK_INT < 34 -> "Android ${Build.VERSION.RELEASE} mixes USB audio unless Vendor Direct HAL active"
+                else -> "USB DAC did not grant BIT_PERFECT mixer; using OS mixer"
+            }
+            return BitPerfectTier.NON_BIT_PERFECT to reason
+        }
+
+        val halTag = when (computeTierAndReason().first) {
+            BitPerfectTier.BIT_PERFECT_HAL -> "BIT_PERFECT HAL"
+            BitPerfectTier.DIRECT_HAL -> if (Bus.rxVendorDirectHal) "Vendor Direct HAL" else "Direct HAL"
+            BitPerfectTier.NON_BIT_PERFECT -> "OS Mixer"
+        }
         fun infoStr(drops: Int, under: Int): String =
             "${formatRateKHz(rate)} · $ch ch · $bitDepth-bit · $halTag · ${latencyMs()} ms · underruns $under · drops $drops"
 
         Bus.rxMediaPaused = false
+        val (initTier, initReason) = computeTierAndReason()
         val initInfo = infoStr(0, 0)
         Bus.audioInfo = initInfo
-        TelemetryStore.updateRx(info = initInfo)
+        TelemetryStore.updateRx(
+            info = initInfo,
+            bitPerfectTier = initTier,
+            bitPerfectReason = initReason,
+            bufferMs = latencyMs(),
+            underrunCount = 0
+        )
         onStatusChanged("$rate Hz, $bitDepth-bit $halTag · ${latencyMs()} ms")
 
         val buf = ByteArray(chunkBytes)
+        val int32Buf = if (trackEncoding == AudioFormat.ENCODING_PCM_32BIT) ByteArray(burstFrames * ch * 4) else null
         var lastUnder = 0
         var drops = 0
         var goodStreak = 0
@@ -358,12 +432,16 @@ class ReceiverMixer(
         var bytesSinceKbps = 0L
         var lastKbpsMs = System.currentTimeMillis()
         var lastWaveMs = 0L
+        var lastGuardMs = 0L
         var rxLevelSmoothed = 0f
         var rxKbpsVal = 0
+        var silentSinceMs = 0L
+        var directRampProgress = 0f
+        var curDirectVol = 0f
         try {
             track.play()
             while (slot.active && !directAbortRequested.get()) {
-                if (!Bus.rxDirectHal || ReceiverDspEngine.isAnyDspActive()) {
+                if ((!Bus.rxDirectHal && !Bus.rxVendorDirectHal) || ReceiverDspEngine.isAnyDspActive() || Bus.rxTestToneChannel != 0) {
                     directAbortRequested.set(true)
                     break
                 }
@@ -385,6 +463,15 @@ class ReceiverMixer(
                     ENC_PCM_24 -> AudioSamples.peakPcm24(buf, got)
                     else -> AudioSamples.peakPcm16(buf, got)
                 }
+                if (peak < 0.0005f) {
+                    if (silentSinceMs == 0L) silentSinceMs = nowMs
+                    else if (Bus.rxIdleStopMinutes > 0 && nowMs - silentSinceMs >= Bus.rxIdleStopMinutes * 60_000L) {
+                        onIdleAutoStop?.invoke()
+                        return
+                    }
+                } else {
+                    silentSinceMs = 0L
+                }
                 slot.level = slot.level * 0.5f + peak * 0.5f
                 rxLevelSmoothed = slot.level
                 if (nowMs - lastKbpsMs >= 500L) {
@@ -393,6 +480,7 @@ class ReceiverMixer(
                     bytesSinceKbps = 0L
                     lastKbpsMs = nowMs
                 }
+                val (tier, tierReason) = computeTierAndReason()
                 if (nowMs - lastWaveMs >= 45L) {
                     lastWaveMs = nowMs
                     val wave = when (enc) {
@@ -404,14 +492,37 @@ class ReceiverMixer(
                         level = rxLevelSmoothed,
                         kbps = rxKbpsVal,
                         info = Bus.audioInfo,
-                        waveform = wave
+                        waveform = wave,
+                        bitPerfectTier = tier,
+                        bitPerfectReason = tierReason,
+                        bufferMs = latencyMs(),
+                        underrunCount = lastUnder
                     )
                 }
                 publishSources(force = false)
 
+                if (nowMs - lastGuardMs >= 250L) {
+                    lastGuardMs = nowMs
+                    VolumeSafetyManager.enforceLockAndCap(ctx, currentRoutedDev)
+                }
+                if (directRampProgress < 1f) {
+                    directRampProgress = (directRampProgress + 0.34f).coerceAtMost(1f)
+                }
+                val rampEnv = (0.5 - 0.5 * cos(PI * directRampProgress)).toFloat()
+                val desiredTrackVol = perceptualVolumeGain(Bus.rxSoftwareVolumePct) *
+                    (if (isDucked.get()) 0.35f else 1f) * rampEnv
+                val smoothVol = curDirectVol + (desiredTrackVol - curDirectVol) * 0.45f
+                if (kotlin.math.abs(smoothVol - curDirectVol) > 0.002f || (directRampProgress >= 1f && curDirectVol != desiredTrackVol)) {
+                    curDirectVol = if (kotlin.math.abs(desiredTrackVol - smoothVol) < 0.003f) desiredTrackVol else smoothVol
+                    runCatching { track.setVolume(curDirectVol) }
+                }
+
                 if (enc == ENC_PCM_FLOAT) {
                     val floats = AudioSamples.pcmFloatBytesToFloatStereo(buf, got, ch)
                     track.write(floats, 0, floats.size, AudioTrack.WRITE_BLOCKING)
+                } else if (trackEncoding == AudioFormat.ENCODING_PCM_32BIT && int32Buf != null) {
+                    val outLen = AudioSamples.pcm24ToInt32Le(buf, got, int32Buf)
+                    track.write(int32Buf, 0, outLen)
                 } else if (trackEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
                     val floats = AudioSamples.pcm24ToFloatStereo(buf, got, ch)
                     track.write(floats, 0, floats.size, AudioTrack.WRITE_BLOCKING)
@@ -426,7 +537,7 @@ class ReceiverMixer(
                     lastCustomMs = curCustomMs
                     track.setBufferSizeInFrames(computeBufferFrames(rate, burstFrames, minFrames, track.bufferCapacityInFrames))
                     Bus.audioInfo = infoStr(drops, lastUnder)
-                    TelemetryStore.updateRx(info = Bus.audioInfo)
+                    TelemetryStore.updateRx(info = Bus.audioInfo, bufferMs = latencyMs())
                     onStatusChanged("$rate Hz, $bitDepth-bit $halTag · ${latencyMs()} ms")
                 }
 
@@ -449,7 +560,7 @@ class ReceiverMixer(
                         val grown = minOf(cur + burstFrames * 2, track.bufferCapacityInFrames)
                         if (grown > cur) track.setBufferSizeInFrames(grown)
                         Bus.audioInfo = infoStr(drops, u) + " (grew)"
-                        TelemetryStore.updateRx(info = Bus.audioInfo)
+                        TelemetryStore.updateRx(info = Bus.audioInfo, bufferMs = latencyMs(), underrunCount = u)
                     } else if (++goodStreak > shrinkAfter) {
                         goodStreak = 0
                         val cur = track.bufferSizeInFrames
@@ -457,13 +568,13 @@ class ReceiverMixer(
                         if (smaller < cur) {
                             track.setBufferSizeInFrames(smaller)
                             Bus.audioInfo = infoStr(drops, lastUnder)
-                            TelemetryStore.updateRx(info = Bus.audioInfo)
+                            TelemetryStore.updateRx(info = Bus.audioInfo, bufferMs = latencyMs())
                         }
                     }
                 } else if (u != lastUnder) {
                     lastUnder = u
                     Bus.audioInfo = infoStr(drops, u)
-                    TelemetryStore.updateRx(info = Bus.audioInfo)
+                    TelemetryStore.updateRx(info = Bus.audioInfo, bufferMs = latencyMs(), underrunCount = u)
                 }
             }
         } catch (_: EOFException) {
@@ -473,6 +584,9 @@ class ReceiverMixer(
         } finally {
             directActive = false
             try { am.unregisterAudioDeviceCallback(devCallback) } catch (_: Throwable) {}
+            if (Build.VERSION.SDK_INT >= 34 && mixerAttrListener != null) {
+                AudioHalHelper.unregisterMixerAttributesListener(am, mixerAttrListener)
+            }
             try { track.stop(); track.release() } catch (_: Throwable) {}
             if (Build.VERSION.SDK_INT >= 34 && bpDevice != null) {
                 AudioHalHelper.clearBitPerfect(am, bpDevice)
@@ -482,6 +596,10 @@ class ReceiverMixer(
             }
             AudioHalHelper.publishActiveOutput(null, false, null)
         }
+    }
+
+    fun ensureTestToneMixer() {
+        ensureMixerThread(48000)
     }
 
     private fun ensureMixerThread(preferredRate: Int) {
@@ -507,13 +625,21 @@ class ReceiverMixer(
         val minBytes = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_FLOAT)
         val frameBytes = 4 * ch
 
+        val isDucked = AtomicBoolean(false)
         val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
-            ).build()
+            )
+            .setOnAudioFocusChangeListener { change ->
+                when (change) {
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> isDucked.set(true)
+                    AudioManager.AUDIOFOCUS_GAIN -> isDucked.set(false)
+                }
+            }
+            .build()
         var focusOk = false
         try {
             focusOk = am.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
@@ -546,6 +672,8 @@ class ReceiverMixer(
         if (currentRoutedDev != null) {
             try { track.preferredDevice = currentRoutedDev } catch (_: Throwable) {}
         }
+        runCatching { track.setVolume(0f) }
+        VolumeSafetyManager.syncRouteAndApplySafety(ctx, currentRoutedDev, isPlugEvent = false)
         AudioHalHelper.publishActiveOutput(currentRoutedDev, false, ctx)
 
         var lastOutKey = Bus.rxOutputDeviceKey
@@ -554,14 +682,19 @@ class ReceiverMixer(
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
                 AudioHalHelper.inspectOutputHal(ctx)
                 val nextDev = AudioHalHelper.resolveTargetOutputDevice(ctx)
+                val pluggedExternal = addedDevices.any(VolumeSafetyManager::isExternalPluggable)
                 if (nextDev != null && nextDev.id != currentRoutedDev?.id) {
                     currentRoutedDev = nextDev
                     try { track.preferredDevice = nextDev } catch (_: Throwable) {}
+                    VolumeSafetyManager.syncRouteAndApplySafety(ctx, nextDev, isPlugEvent = pluggedExternal)
                     AudioHalHelper.publishActiveOutput(nextDev, false, ctx)
+                } else if (pluggedExternal) {
+                    VolumeSafetyManager.syncRouteAndApplySafety(ctx, currentRoutedDev ?: nextDev, isPlugEvent = true)
                 }
             }
 
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                VolumeSafetyManager.onDevicesRemoved(removedDevices)
                 val removedIds = removedDevices.map { it.id }.toSet()
                 val lostActiveUsb = currentRoutedDev?.let { it.id in removedIds && AudioHalHelper.isUsbOutputDevice(it) } == true
                 AudioHalHelper.inspectOutputHal(ctx)
@@ -569,11 +702,14 @@ class ReceiverMixer(
                     val fallback = AudioHalHelper.resolveTargetOutputDevice(ctx)
                     currentRoutedDev = fallback
                     try { track.preferredDevice = fallback } catch (_: Throwable) {}
+                    VolumeSafetyManager.syncRouteAndApplySafety(ctx, fallback, isPlugEvent = false)
                     AudioHalHelper.publishActiveOutput(fallback, false, ctx)
                     if (Bus.rxUsbDacPauseOnUnplug) {
                         Bus.rxNote = "USB DAC unplugged — paused"
                         onUsbDacUnpluggedPause?.invoke()
                     }
+                } else {
+                    VolumeSafetyManager.enforceLockAndCap(ctx, currentRoutedDev)
                 }
             }
         }
@@ -585,16 +721,33 @@ class ReceiverMixer(
         track.setBufferSizeInFrames(computeBufferFrames(rate, burstFrames, minFrames, track.bufferCapacityInFrames))
 
         fun latencyMs(): Int = (track.bufferSizeInFrames.toLong() * 1000 / rate).toInt()
+        fun computeMixerReason(): String {
+            val txPath = TelemetryStore.rxSignalPath.value
+            val count = sources.size
+            return when {
+                Bus.rxTestToneChannel != 0 -> "L/R Test Tone active (${if (Bus.rxTestToneChannel == 1) "Left" else "Right"} 440 Hz)"
+                ReceiverDspEngine.isAnyDspActive() -> "DSP / EQ processing (${formatRateKHz(rate)})"
+                count > 1 -> "Multi-source software mixer ($count sources)"
+                txPath.reason.isNotBlank() && !txPath.bitPerfectTx -> "Source: ${txPath.reason}"
+                else -> "Android float mixer (${formatRateKHz(rate)})"
+            }
+        }
         fun infoStr(under: Int): String {
             val count = sources.size
             val dspTag = if (ReceiverDspEngine.isAnyDspActive()) " · DSP" else ""
-            val modeTag = if (count > 1) "Mixer ($count sources)" else "Float output"
+            val modeTag = if (Bus.rxTestToneChannel != 0) "Test Tone" else if (count > 1) "Mixer ($count sources)" else "Float output"
             return "${formatRateKHz(rate)} · $modeTag$dspTag · ${latencyMs()} ms · underruns $under"
         }
 
         Bus.rxMediaPaused = false
         Bus.audioInfo = infoStr(0)
-        TelemetryStore.updateRx(info = Bus.audioInfo)
+        TelemetryStore.updateRx(
+            info = Bus.audioInfo,
+            bitPerfectTier = BitPerfectTier.NON_BIT_PERFECT,
+            bitPerfectReason = computeMixerReason(),
+            bufferMs = latencyMs(),
+            underrunCount = 0
+        )
         onStatusChanged("$rate Hz · ${latencyMs()} ms")
 
         val mixBuf = FloatArray(burstFrames * 2)
@@ -604,11 +757,20 @@ class ReceiverMixer(
         var goodStreak = 0
         var shrinkAfter = 500
         var emptyTicks = 0
+        var rampProgress = 0f
+        val rampStep = 1f / maxOf(1f, rate * 0.015f)
+        var hadGap = true
+        var testPhase = 0.0
+        val phaseStep = 2.0 * PI * 440.0 / rate.toDouble()
+        var silentSinceMs = 0L
+        var lastGuardMs = 0L
+        var curMixerTrackVol = 0f
 
         try {
             track.play()
             while (mixerRunning.get()) {
-                if (sources.isEmpty()) {
+                val toneCh = Bus.rxTestToneChannel
+                if (sources.isEmpty() && toneCh == 0) {
                     emptyTicks++
                     if (emptyTicks > 25) break
                     Thread.sleep(10)
@@ -618,45 +780,91 @@ class ReceiverMixer(
                 java.util.Arrays.fill(mixBuf, 0f)
                 var hadAudio = false
 
-                for ((id, slot) in sources) {
-                    val muted = Bus.rxSourceMutes[id] ?: false
-                    val gain = if (muted) 0f else (Bus.rxSourceGains[id] ?: 1f)
-                    var outPos = 0
-                    while (outPos < mixBuf.size) {
-                        var cur = leftovers[id]
-                        var curPos = leftoverPos[id] ?: 0
-                        if (cur == null || curPos >= cur.size) {
-                            cur = slot.queue.poll()
-                            curPos = 0
-                            if (cur == null) break
-                            leftovers[id] = cur
-                        }
-                        val availFloats = cur.size - curPos
-                        val take = minOf(availFloats, mixBuf.size - outPos)
-                        if (gain > 0f) {
-                            for (i in 0 until take) {
-                                mixBuf[outPos + i] += cur[curPos + i] * gain
+                if (toneCh != 0) {
+                    hadAudio = true
+                    var f = 0
+                    while (f < mixBuf.size) {
+                        val s = (sin(testPhase) * 0.14).toFloat()
+                        testPhase += phaseStep
+                        if (testPhase >= 2.0 * PI) testPhase -= 2.0 * PI
+                        mixBuf[f] = if (toneCh == 1) s else 0f
+                        mixBuf[f + 1] = if (toneCh == 2) s else 0f
+                        f += 2
+                    }
+                } else {
+                    for ((id, slot) in sources) {
+                        val muted = Bus.rxSourceMutes[id] ?: false
+                        val gain = if (muted) 0f else (Bus.rxSourceGains[id] ?: 1f)
+                        var outPos = 0
+                        while (outPos < mixBuf.size) {
+                            var cur = leftovers[id]
+                            var curPos = leftoverPos[id] ?: 0
+                            if (cur == null || curPos >= cur.size) {
+                                cur = slot.queue.poll()
+                                curPos = 0
+                                if (cur == null) break
+                                leftovers[id] = cur
                             }
-                            hadAudio = true
+                            val availFloats = cur.size - curPos
+                            val take = minOf(availFloats, mixBuf.size - outPos)
+                            if (gain > 0f) {
+                                for (i in 0 until take) {
+                                    mixBuf[outPos + i] += cur[curPos + i] * gain
+                                }
+                                hadAudio = true
+                            }
+                            curPos += take
+                            leftoverPos[id] = curPos
+                            if (curPos >= cur.size) {
+                                leftovers.remove(id)
+                                leftoverPos.remove(id)
+                            }
+                            outPos += take
                         }
-                        curPos += take
-                        leftoverPos[id] = curPos
-                        if (curPos >= cur.size) {
-                            leftovers.remove(id)
-                            leftoverPos.remove(id)
-                        }
-                        outPos += take
                     }
                 }
 
                 if (!hadAudio) {
+                    hadGap = true
                     Thread.sleep(5)
                     continue
                 }
 
-                dsp.processStereoFloat(mixBuf, mixBuf.size, rate)
+                if (toneCh == 0) {
+                    dsp.processStereoFloat(mixBuf, mixBuf.size, rate)
+                }
+
+                if (hadGap) {
+                    rampProgress = 0f
+                    hadGap = false
+                }
+                if (rampProgress < 1f) {
+                    var i = 0
+                    while (i + 1 < mixBuf.size && rampProgress < 1f) {
+                        val env = (0.5 - 0.5 * cos(PI * rampProgress)).toFloat()
+                        mixBuf[i] *= env
+                        mixBuf[i + 1] *= env
+                        rampProgress = (rampProgress + rampStep).coerceAtMost(1f)
+                        i += 2
+                    }
+                }
 
                 val peak = AudioSamples.peakFloat(mixBuf)
+                val nowMs = System.currentTimeMillis()
+                if (toneCh == 0 && sources.isNotEmpty()) {
+                    if (peak < 0.0005f) {
+                        if (silentSinceMs == 0L) silentSinceMs = nowMs
+                        else if (Bus.rxIdleStopMinutes > 0 && nowMs - silentSinceMs >= Bus.rxIdleStopMinutes * 60_000L) {
+                            onIdleAutoStop?.invoke()
+                            break
+                        }
+                    } else {
+                        silentSinceMs = 0L
+                    }
+                } else {
+                    silentSinceMs = 0L
+                }
+
                 val levelSmoothed = TelemetryStore.rxTelemetry.value.level * 0.5f + peak * 0.5f
                 val wave = AudioSamples.waveformFloat(mixBuf)
                 val kbps = ((rate.toLong() * 32L * 2L) / 1000L).toInt()
@@ -664,9 +872,25 @@ class ReceiverMixer(
                     level = levelSmoothed,
                     kbps = kbps,
                     info = Bus.audioInfo,
-                    waveform = wave
+                    waveform = wave,
+                    bitPerfectTier = BitPerfectTier.NON_BIT_PERFECT,
+                    bitPerfectReason = computeMixerReason(),
+                    bufferMs = latencyMs(),
+                    underrunCount = lastUnder
                 )
                 publishSources(force = false)
+
+                if (nowMs - lastGuardMs >= 250L) {
+                    lastGuardMs = nowMs
+                    VolumeSafetyManager.enforceLockAndCap(ctx, currentRoutedDev)
+                }
+                val desiredMixVol = perceptualVolumeGain(Bus.rxSoftwareVolumePct) *
+                    (if (isDucked.get()) 0.35f else 1f)
+                val nextMixVol = curMixerTrackVol + (desiredMixVol - curMixerTrackVol) * 0.45f
+                if (kotlin.math.abs(nextMixVol - curMixerTrackVol) > 0.002f || curMixerTrackVol != desiredMixVol) {
+                    curMixerTrackVol = if (kotlin.math.abs(desiredMixVol - nextMixVol) < 0.003f) desiredMixVol else nextMixVol
+                    runCatching { track.setVolume(curMixerTrackVol) }
+                }
 
                 track.write(mixBuf, 0, mixBuf.size, AudioTrack.WRITE_BLOCKING)
 
@@ -677,7 +901,7 @@ class ReceiverMixer(
                     lastCustomMs = curCustomMs
                     track.setBufferSizeInFrames(computeBufferFrames(rate, burstFrames, minFrames, track.bufferCapacityInFrames))
                     Bus.audioInfo = infoStr(lastUnder)
-                    TelemetryStore.updateRx(info = Bus.audioInfo)
+                    TelemetryStore.updateRx(info = Bus.audioInfo, bufferMs = latencyMs())
                     onStatusChanged("${formatRateKHz(rate)} · ${latencyMs()} ms")
                 }
 
@@ -693,6 +917,9 @@ class ReceiverMixer(
                 }
 
                 val u = track.underrunCount
+                if (u != lastUnder) {
+                    rampProgress = 0f // Anti-pop recovery ramp on underrun
+                }
                 if (curMode == BufferMode.Auto) {
                     if (u != lastUnder) {
                         lastUnder = u; goodStreak = 0; shrinkAfter = minOf(shrinkAfter * 2, 6000)
@@ -700,7 +927,7 @@ class ReceiverMixer(
                         val grown = minOf(cur + burstFrames * 2, track.bufferCapacityInFrames)
                         if (grown > cur) track.setBufferSizeInFrames(grown)
                         Bus.audioInfo = infoStr(u) + " (grew)"
-                        TelemetryStore.updateRx(info = Bus.audioInfo)
+                        TelemetryStore.updateRx(info = Bus.audioInfo, bufferMs = latencyMs(), underrunCount = u)
                     } else if (++goodStreak > shrinkAfter) {
                         goodStreak = 0
                         val cur = track.bufferSizeInFrames
@@ -708,15 +935,18 @@ class ReceiverMixer(
                         if (smaller < cur) {
                             track.setBufferSizeInFrames(smaller)
                             Bus.audioInfo = infoStr(lastUnder)
-                            TelemetryStore.updateRx(info = Bus.audioInfo)
+                            TelemetryStore.updateRx(info = Bus.audioInfo, bufferMs = latencyMs())
                         }
                     }
                 } else if (u != lastUnder) {
                     lastUnder = u
                     Bus.audioInfo = infoStr(u)
-                    TelemetryStore.updateRx(info = Bus.audioInfo)
+                    TelemetryStore.updateRx(info = Bus.audioInfo, bufferMs = latencyMs(), underrunCount = u)
                 }
             }
+            // Anti-pop soft fade-out tail on clean stop
+            val tail = FloatArray(minOf(mixBuf.size, maxOf(2, (rate * 0.015f).toInt() * 2)))
+            runCatching { track.write(tail, 0, tail.size, AudioTrack.WRITE_BLOCKING) }
         } catch (_: InterruptedException) {
         } catch (t: Throwable) {
             logCrash(ctx, t)

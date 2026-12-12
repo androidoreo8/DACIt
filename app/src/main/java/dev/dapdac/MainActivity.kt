@@ -66,6 +66,14 @@ class MainActivity : ComponentActivity() {
         if (uri != null) importSquigFromUri(uri)
     }
 
+    private val exportBackupJsonLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) writeBackupToUri(uri)
+    }
+
+    private val importBackupJsonLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) readBackupFromUri(uri)
+    }
+
     var showQr by mutableStateOf(false)
     var showDiagnostics by mutableStateOf(false)
     var showNotificationPrompt by mutableStateOf(false)
@@ -78,6 +86,7 @@ class MainActivity : ComponentActivity() {
     private var usbReceiverRegistered = false
     private var btReceiverRegistered = false
     private var pendingBtAction: (() -> Unit)? = null
+    private val startupAutoReconnectRan = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val foregroundKeyRouter = HardwareMediaKeyRouter(
         onSkip = { fwd -> sendActiveKeyCmd(if (fwd) CMD_NEXT else CMD_PREV) },
@@ -159,7 +168,6 @@ class MainActivity : ComponentActivity() {
             try { prev?.uncaughtException(thread, t) } catch (_: Throwable) {}
         }
         try { Prefs.load(this) } catch (t: Throwable) { logCrash(this, t) }
-        LocalPlayerEngine.init(this)
         activeTab = Prefs.savedTab(this)
         refreshPermissionState(this)
         BluetoothSppHelper.syncAdapterState(this)
@@ -173,7 +181,9 @@ class MainActivity : ComponentActivity() {
         try { handle(intent) } catch (t: Throwable) { logCrash(this, t) }
         try { checkExistingAccessory() } catch (t: Throwable) { logCrash(this, t) }
         try { restoreReceiverListenerIfWanted() } catch (t: Throwable) { logCrash(this, t) }
-        try { autoReconnectOnStartupIfEnabled() } catch (t: Throwable) { logCrash(this, t) }
+        LocalPlayerEngine.init(this) {
+            try { autoReconnectOnStartupIfEnabled() } catch (t: Throwable) { logCrash(this, t) }
+        }
 
         try {
             setContent { App(this) }
@@ -229,6 +239,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun autoReconnectOnStartupIfEnabled() {
+        if (!startupAutoReconnectRan.compareAndSet(false, true)) return
         val presetId = intent?.getStringExtra("start_preset_id").orEmpty()
         if (presetId.isNotBlank()) {
             Bus.presets.firstOrNull { it.id == presetId }?.let { preset ->
@@ -350,6 +361,49 @@ class MainActivity : ComponentActivity() {
             }
         } catch (_: Throwable) {
             Toast.makeText(this, "Failed to read PEQ file", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun exportSettingsJson() {
+        try {
+            exportBackupJsonLauncher.launch("dacit-backup.json")
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Save picker unavailable", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun importSettingsJson() {
+        try {
+            importBackupJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Open picker unavailable", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun writeBackupToUri(uri: Uri) {
+        try {
+            val json = Prefs.exportBackupJson(this)
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(json.toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+            Toast.makeText(this, "Exported DACIt settings & EQ profiles", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Failed to export settings", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun readBackupFromUri(uri: Uri) {
+        try {
+            val raw = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            if (Prefs.importBackupJson(this, raw)) {
+                Bus.rxDspVersion++
+                Toast.makeText(this, "Imported DACIt settings & EQ profiles", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Invalid DACIt backup JSON", Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Failed to read backup file", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -796,14 +850,18 @@ fun App(act: MainActivity) {
                 Bus.sampleRate, Bus.bitDepth, Bus.codec, Bus.codecBitrate,
                 Bus.captureMediaOnly, Bus.useUdpWireless, Bus.bufferMode, Bus.customBufferMs,
                 Bus.mute, Bus.muteMode, Bus.remapButtons, Bus.rxRemap,
-                Bus.rxAutoResetVolume, Bus.rxDirectHal, Bus.rxBootStart,
+                Bus.rxAutoResetVolume, Bus.rxVolumeLockEnabled, Bus.rxVolumeCapPct,
+                Bus.rxPlugDefaultVolEnabled, Bus.rxPlugDefaultVolPct, Bus.rxPlugVolMode,
+                Bus.rxSoftwareVolumePct, Bus.rxDirectHal, Bus.rxVendorDirectHal, Bus.rxBootStart,
                 Bus.rxBalance, Bus.rxMono, Bus.seekExponential, Bus.seekStepSec,
                 Bus.seekRepeatMs, Bus.seekProtocol, Bus.rxUsbDacAutoRoute,
                 Bus.rxOutputDeviceKey, Bus.rxUsbDacPauseOnUnplug, Bus.transport,
                 Bus.hotspotHost, Bus.target, Bus.usbSel, Bus.btTargetAddress,
                 Bus.autoReconnectStartup, Bus.streamSourceMode,
                 Bus.rxDspEnabled, Bus.rxEqMode, Bus.rxPreampDb, Bus.rxAutoHeadroom,
-                Bus.rxCrossfeedPct, Bus.rxDspVersion, Bus.rxAutoDacProfile, Bus.pinnedTilePresetId
+                Bus.rxCrossfeedPct, Bus.rxDspVersion, Bus.rxAutoDacProfile, Bus.pinnedTilePresetId,
+                Bus.rxIdleStopMinutes, Bus.localPlayerAutoRate, Bus.localPlayerFixedFallback,
+                Bus.localPlayerReplayGain, Bus.localPlayerReplayGainPreampDb
             )
         }.drop(1).collect {
             Prefs.scheduleSave(act)

@@ -77,4 +77,31 @@ object DacItEngine {
         Bus.rxDspVersion++
         return true
     }
+
+    fun setVolumeProtection(
+        lockEnabled: Boolean = Bus.rxVolumeLockEnabled,
+        capPct: Int = Bus.rxVolumeCapPct
+    ) {
+        Bus.rxVolumeLockEnabled = lockEnabled
+        Bus.rxVolumeCapPct = capPct.coerceIn(10, 100)
+    }
+
+    fun setPlugInDefaultVolume(
+        enabled: Boolean,
+        defaultPct: Int = Bus.rxPlugDefaultVolPct,
+        mode: VolumeControlMode = Bus.rxPlugVolMode
+    ) {
+        Bus.rxPlugDefaultVolEnabled = enabled
+        Bus.rxPlugDefaultVolPct = defaultPct.coerceIn(1, 100)
+        Bus.rxPlugVolMode = mode
+    }
+
+    fun setSoftwareVolumePct(pct: Int) {
+        Bus.rxSoftwareVolumePct = pct.coerceIn(0, 100)
+    }
+
+    fun exportSettingsJson(ctx: android.content.Context): String = Prefs.exportBackupJson(ctx)
+
+    fun importSettingsJson(ctx: android.content.Context, jsonText: String): Boolean =
+        Prefs.importBackupJson(ctx, jsonText)
 }

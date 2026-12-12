@@ -39,7 +39,7 @@ fun DspSettingsCard(act: MainActivity) {
     val trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
 
     val curvePoints = remember(
-        dspVer, Bus.rxDspEnabled, Bus.rxEqMode, Bus.rxPreampDb,
+        dspVer, Bus.rxDspEnabled, Bus.rxDspBypassTemp, Bus.rxEqMode, Bus.rxPreampDb,
         Bus.rxAutoHeadroom, Bus.rxGeqBandsDb.toList(), Bus.rxPeqFilters.toList()
     ) {
         val freqs = FloatArray(72) { idx ->
@@ -71,13 +71,14 @@ fun DspSettingsCard(act: MainActivity) {
                         Text("Receiver EQ, PEQ & Crossfeed", style = MaterialTheme.typography.titleMedium)
                     }
                     Text(
-                        if (!Bus.rxDspEnabled) {
-                            if (Bus.rxCrossfeedPct < 0.5f && Bus.rxDirectHal) "Bypassed (bit-perfect HAL active)"
-                            else "EQ off · flat response"
-                        } else {
-                            val modeName = if (Bus.rxEqMode == EqMode.GEQ_32) "32-Band GEQ" else "PEQ: ${Bus.rxPeqProfileName}"
-                            val effPre = ReceiverDspEngine.effectivePreampDb(activeSampleRate)
-                            "$modeName · Preamp ${"%.1f".format(effPre)} dB"
+                        when {
+                            Bus.rxDspBypassTemp -> "A/B Bypass active · filters preserved"
+                            !Bus.rxDspEnabled -> if (Bus.rxCrossfeedPct < 0.5f && Bus.rxDirectHal) "Bypassed (bit-perfect HAL active)" else "EQ off · flat response"
+                            else -> {
+                                val modeName = if (Bus.rxEqMode == EqMode.GEQ_32) "32-Band GEQ" else "PEQ: ${Bus.rxPeqProfileName}"
+                                val effPre = ReceiverDspEngine.effectivePreampDb(activeSampleRate)
+                                "$modeName · Preamp ${"%.1f".format(effPre)} dB"
+                            }
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -87,10 +88,51 @@ fun DspSettingsCard(act: MainActivity) {
                     checked = Bus.rxDspEnabled,
                     onCheckedChange = {
                         Bus.rxDspEnabled = it
+                        Bus.rxDspBypassTemp = false
                         Bus.rxDspVersion++
                     },
                     modifier = Modifier.testTag("rx_dsp_enable_switch")
                 )
+            }
+
+            // A/B Instant Bypass + L/R Channel Check
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                FilterChip(
+                    selected = Bus.rxDspBypassTemp,
+                    onClick = {
+                        Bus.rxDspBypassTemp = !Bus.rxDspBypassTemp
+                        Bus.rxDspVersion++
+                    },
+                    modifier = Modifier.testTag("dsp_ab_bypass_chip"),
+                    label = { Text(if (Bus.rxDspBypassTemp) "A/B: Bypassed" else "A/B: EQ Active", maxLines = 1, softWrap = false) }
+                )
+                FilterChip(
+                    selected = Bus.rxTestToneChannel == 1,
+                    onClick = {
+                        val next = if (Bus.rxTestToneChannel == 1) 0 else 1
+                        ReceiverService.triggerTestTone(act, next)
+                    },
+                    modifier = Modifier.testTag("dsp_test_left_chip"),
+                    label = { Text("Test L", maxLines = 1, softWrap = false) }
+                )
+                FilterChip(
+                    selected = Bus.rxTestToneChannel == 2,
+                    onClick = {
+                        val next = if (Bus.rxTestToneChannel == 2) 0 else 2
+                        ReceiverService.triggerTestTone(act, next)
+                    },
+                    modifier = Modifier.testTag("dsp_test_right_chip"),
+                    label = { Text("Test R", maxLines = 1, softWrap = false) }
+                )
+                if (Bus.rxTestToneChannel != 0) {
+                    TextButton(
+                        onClick = { ReceiverService.triggerTestTone(act, 0) },
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("dsp_test_stop_button")
+                    ) { Text("Stop tone") }
+                }
             }
 
             // Live Frequency Response Curve Canvas (20 Hz - 20 kHz log grid, +/- 15 dB)
@@ -137,7 +179,7 @@ fun DspSettingsCard(act: MainActivity) {
                         }
                         drawPath(
                             path = path,
-                            color = if (Bus.rxDspEnabled) curveColor else curveColor.copy(alpha = 0.4f),
+                            color = if (Bus.rxDspEnabled && !Bus.rxDspBypassTemp) curveColor else curveColor.copy(alpha = 0.4f),
                             style = Stroke(width = 3.5f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                         )
                     }

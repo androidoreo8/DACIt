@@ -77,6 +77,14 @@ enum class SeekProtocol { Auto, SeekTo, TransportFF, MediaKey }
 enum class EqMode { GEQ_32, PEQ }
 enum class StreamSourceMode { SystemAudio, LocalPlayer }
 enum class RepeatMode { Off, All, One }
+enum class VolumeControlMode { AUTO, HARDWARE, SOFTWARE }
+
+fun perceptualVolumeGain(pct: Int): Float {
+    val clamped = pct.coerceIn(0, 100)
+    if (clamped >= 100) return 1f
+    if (clamped <= 0) return 0f
+    return Math.pow(clamped / 100.0, 2.2).toFloat().coerceIn(0f, 1f)
+}
 
 data class PeqFilterSpec(
     val enabled: Boolean = true,
@@ -203,7 +211,16 @@ object Bus {
     @Volatile var lastUsbScanMs: Long = 0L
 
     var rxAutoResetVolume by mutableStateOf(false)
+    var rxVolumeLockEnabled by mutableStateOf(true)
+    var rxVolumeCapPct by mutableIntStateOf(65)
+    var rxPlugDefaultVolEnabled by mutableStateOf(false)
+    var rxPlugDefaultVolPct by mutableIntStateOf(15)
+    var rxPlugVolMode by mutableStateOf(VolumeControlMode.AUTO)
+    var rxSoftwareVolumePct by mutableIntStateOf(100)
+    var rxHardwareVolumeFixed by mutableStateOf(false)
+    var rxVolumeGuardNote by mutableStateOf("")
     var rxDirectHal by mutableStateOf(false)
+    var rxVendorDirectHal by mutableStateOf(false)
     var rxBootStart by mutableStateOf(false)
     var rxBalance by mutableFloatStateOf(0f)
     var rxMono by mutableStateOf(false)
@@ -222,6 +239,7 @@ object Bus {
     var rxActiveBitPerfect by mutableStateOf(false)
 
     var rxDspEnabled by mutableStateOf(false)
+    var rxDspBypassTemp by mutableStateOf(false)
     var rxEqMode by mutableStateOf(EqMode.PEQ)
     var rxPreampDb by mutableFloatStateOf(0f)
     var rxAutoHeadroom by mutableStateOf(true)
@@ -231,6 +249,17 @@ object Bus {
     var rxPeqProfileName by mutableStateOf("Flat")
     var rxAutoDacProfile by mutableStateOf(true)
     @Volatile var rxDspVersion: Int = 0
+
+    var rxSleepTimerMinutes by mutableIntStateOf(0)
+    var rxSleepDeadlineMs by mutableLongStateOf(0L)
+    var rxIdleStopMinutes by mutableIntStateOf(0)
+    var rxTestToneChannel by mutableIntStateOf(0) // 0=off, 1=L, 2=R
+
+    var localPlayerAutoRate by mutableStateOf(true)
+    var localPlayerFixedFallback by mutableStateOf(true)
+    var localPlayerReplayGain by mutableStateOf(false)
+    var localPlayerReplayGainPreampDb by mutableFloatStateOf(0f)
+    var localPlayerTrackGainDb by mutableStateOf<Float?>(null)
 
     var autoReconnectStartup by mutableStateOf(false)
     var streamSourceMode by mutableStateOf(StreamSourceMode.SystemAudio)
@@ -373,6 +402,18 @@ object Prefs {
     private const val KEY_PLAYER_QUEUE = "player_queue_uris"
     private const val KEY_PLAYER_REPEAT = "player_repeat"
     private const val KEY_PLAYER_SHUFFLE = "player_shuffle"
+    private const val KEY_RX_VENDOR_DIRECT = "rx_vendor_direct_hal"
+    private const val KEY_RX_IDLE_STOP = "rx_idle_stop_min"
+    private const val KEY_LP_AUTO_RATE = "lp_auto_rate"
+    private const val KEY_LP_FIXED_FALLBACK = "lp_fixed_fallback"
+    private const val KEY_LP_REPLAY_GAIN = "lp_replay_gain"
+    private const val KEY_LP_RG_PREAMP = "lp_rg_preamp_db"
+    private const val KEY_RX_VOL_LOCK = "rx_vol_lock_enabled"
+    private const val KEY_RX_VOL_CAP = "rx_vol_cap_pct"
+    private const val KEY_RX_PLUG_DEF_EN = "rx_plug_def_vol_enabled"
+    private const val KEY_RX_PLUG_DEF_PCT = "rx_plug_def_vol_pct"
+    private const val KEY_RX_PLUG_VOL_MODE = "rx_plug_vol_mode"
+    private const val KEY_RX_SW_VOL_PCT = "rx_sw_vol_pct"
 
     @Volatile private var loaded = false
     private val saveHandler = Handler(Looper.getMainLooper())
@@ -476,6 +517,20 @@ object Prefs {
         Bus.presets.addAll(decodePresetsJson(p.getString(KEY_PRESETS, "") ?: ""))
         Bus.activePresetId = p.getString(KEY_ACTIVE_PRESET, "") ?: ""
         Bus.pinnedTilePresetId = p.getString(KEY_PINNED_TILE_PRESET, "") ?: ""
+        Bus.rxVendorDirectHal = p.getBoolean(KEY_RX_VENDOR_DIRECT, false)
+        Bus.rxIdleStopMinutes = p.getInt(KEY_RX_IDLE_STOP, 0).coerceIn(0, 120)
+        Bus.localPlayerAutoRate = p.getBoolean(KEY_LP_AUTO_RATE, true)
+        Bus.localPlayerFixedFallback = p.getBoolean(KEY_LP_FIXED_FALLBACK, true)
+        Bus.localPlayerReplayGain = p.getBoolean(KEY_LP_REPLAY_GAIN, false)
+        Bus.localPlayerReplayGainPreampDb = p.getFloat(KEY_LP_RG_PREAMP, 0f).coerceIn(-12f, 12f)
+        Bus.rxVolumeLockEnabled = p.getBoolean(KEY_RX_VOL_LOCK, true)
+        Bus.rxVolumeCapPct = p.getInt(KEY_RX_VOL_CAP, 65).coerceIn(10, 100)
+        Bus.rxPlugDefaultVolEnabled = p.getBoolean(KEY_RX_PLUG_DEF_EN, Bus.rxAutoResetVolume)
+        Bus.rxPlugDefaultVolPct = p.getInt(KEY_RX_PLUG_DEF_PCT, if (Bus.rxAutoResetVolume) 10 else 15).coerceIn(1, 100)
+        Bus.rxPlugVolMode = runCatching {
+            VolumeControlMode.valueOf(p.getString(KEY_RX_PLUG_VOL_MODE, "AUTO")!!)
+        }.getOrDefault(VolumeControlMode.AUTO)
+        Bus.rxSoftwareVolumePct = p.getInt(KEY_RX_SW_VOL_PCT, 100).coerceIn(0, 100)
     }
 
     fun save(ctx: Context) {
@@ -532,6 +587,18 @@ object Prefs {
         p.putString(KEY_PRESETS, encodePresetsJson(Bus.presets))
         p.putString(KEY_ACTIVE_PRESET, Bus.activePresetId)
         p.putString(KEY_PINNED_TILE_PRESET, Bus.pinnedTilePresetId)
+        p.putBoolean(KEY_RX_VENDOR_DIRECT, Bus.rxVendorDirectHal)
+        p.putInt(KEY_RX_IDLE_STOP, Bus.rxIdleStopMinutes)
+        p.putBoolean(KEY_LP_AUTO_RATE, Bus.localPlayerAutoRate)
+        p.putBoolean(KEY_LP_FIXED_FALLBACK, Bus.localPlayerFixedFallback)
+        p.putBoolean(KEY_LP_REPLAY_GAIN, Bus.localPlayerReplayGain)
+        p.putFloat(KEY_LP_RG_PREAMP, Bus.localPlayerReplayGainPreampDb)
+        p.putBoolean(KEY_RX_VOL_LOCK, Bus.rxVolumeLockEnabled)
+        p.putInt(KEY_RX_VOL_CAP, Bus.rxVolumeCapPct)
+        p.putBoolean(KEY_RX_PLUG_DEF_EN, Bus.rxPlugDefaultVolEnabled)
+        p.putInt(KEY_RX_PLUG_DEF_PCT, Bus.rxPlugDefaultVolPct)
+        p.putString(KEY_RX_PLUG_VOL_MODE, Bus.rxPlugVolMode.name)
+        p.putInt(KEY_RX_SW_VOL_PCT, Bus.rxSoftwareVolumePct)
         p.apply()
     }
 
@@ -597,6 +664,59 @@ object Prefs {
         val shuf = p.getBoolean(KEY_PLAYER_SHUFFLE, false)
         return Triple(list, rep, shuf)
     }
+
+    fun exportBackupJson(ctx: Context): String {
+        save(ctx)
+        val p = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+        val prefsObj = JSONObject()
+        for ((k, v) in p.all) {
+            when (v) {
+                is Boolean -> prefsObj.put(k, v)
+                is Int -> prefsObj.put(k, v)
+                is Long -> prefsObj.put(k, v)
+                is Float -> prefsObj.put(k, v.toDouble())
+                is String -> prefsObj.put(k, v)
+            }
+        }
+        val root = JSONObject().apply {
+            put("format", "dacit-backup")
+            put("version", 1)
+            put("exportedAtMs", System.currentTimeMillis())
+            put("prefs", prefsObj)
+        }
+        return root.toString(2)
+    }
+
+    fun importBackupJson(ctx: Context, raw: String): Boolean = runCatching {
+        val root = JSONObject(raw)
+        if (root.optString("format") != "dacit-backup") return false
+        val prefsObj = root.optJSONObject("prefs") ?: return false
+        val editor = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
+        val floatKeys = setOf(KEY_RX_BALANCE, KEY_PREAMP_DB, KEY_CROSSFEED_PCT, KEY_LP_RG_PREAMP)
+        val intKeys = setOf(
+            KEY_TAB, KEY_RATE, KEY_BIT_DEPTH, KEY_BITRATE, KEY_CUSTOM_BUF_MS,
+            KEY_SEEK_STEP, KEY_SEEK_REPEAT, KEY_RX_IDLE_STOP,
+            KEY_RX_VOL_CAP, KEY_RX_PLUG_DEF_PCT, KEY_RX_SW_VOL_PCT
+        )
+        val keys = prefsObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = prefsObj.opt(k) ?: continue
+            when {
+                v is Boolean -> editor.putBoolean(k, v)
+                k in floatKeys && v is Number -> editor.putFloat(k, v.toFloat())
+                k in intKeys && v is Number -> editor.putInt(k, v.toInt())
+                v is Int -> editor.putInt(k, v)
+                v is Long -> editor.putInt(k, v.toInt())
+                v is Double -> editor.putFloat(k, v.toFloat())
+                v is String -> editor.putString(k, v)
+            }
+        }
+        editor.commit()
+        loaded = false
+        load(ctx, force = true)
+        true
+    }.getOrDefault(false)
 
     private fun encodePeqFiltersJson(list: List<PeqFilterSpec>): String {
         val arr = JSONArray()

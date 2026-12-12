@@ -326,6 +326,8 @@ class SenderService : Service() {
     ) {
         var attempt = 0
         val maxAttempts = 30
+        var wasRateSwitch = false
+        LocalPlayerEngine.fixedFallbackActive = false
         while (running && !destroying) {
             try {
                 attempt++
@@ -334,7 +336,7 @@ class SenderService : Service() {
                     muteController.applyCurrentMuteMode()
                 }
                 Bus.senderInfo = "${formatRateKHz(rate)} · ${transport.name} · attempt $attempt"
-                if (attempt > 1) {
+                if (attempt > 1 && !wasRateSwitch) {
                     baseTxStatus = if (transport == Transport.HOTSPOT) {
                         "Waiting for the Receiver's listener… (attempt $attempt/$maxAttempts)"
                     } else {
@@ -344,15 +346,32 @@ class SenderService : Service() {
                     Bus.txStatus = baseTxStatus
                     updateNotification(force = true)
                 }
+                wasRateSwitch = false
                 streamOnce(mp, sourceMode, transport, hosts, usb, btAddress, rate)
                 break
+            } catch (r: LocalPlayerEngine.RateSwitchRequiredException) {
+                logEvent(this, "Per-track rate switch -> ${r.targetRate} Hz / ${r.targetDepth}-bit")
+                wasRateSwitch = true
+                attempt = maxOf(0, attempt - 1)
+                baseTxStatus = "Switching format to ${formatRateKHz(r.targetRate)} / ${r.targetDepth}-bit…"
+                Bus.txStatus = baseTxStatus
+                updateNotification()
+                try { Thread.sleep(80) } catch (_: InterruptedException) { break }
             } catch (e: SecurityException) {
                 refreshPermissionState(this)
                 Bus.txStatus = "Audio capture permission required"
                 running = false
                 break
-            } catch (_: ConnectException) {
+            } catch (ce: ConnectException) {
                 if (!running || destroying) break
+                if (wasRateSwitch && Bus.localPlayerFixedFallback) {
+                    LocalPlayerEngine.fixedFallbackActive = true
+                    wasRateSwitch = false
+                    attempt = maxOf(0, attempt - 1)
+                    logEvent(this, "Rate switch failed; falling back to fixed ${Bus.sampleRate} Hz")
+                    try { Thread.sleep(150) } catch (_: InterruptedException) { break }
+                    continue
+                }
                 if (attempt >= maxAttempts) { Bus.txStatus = "Giving up after $maxAttempts attempts. Tap Start streaming again."; break }
                 baseTxStatus = if (transport == Transport.HOTSPOT) {
                     "Waiting for the Receiver's listener… (attempt $attempt/$maxAttempts)"
@@ -365,6 +384,14 @@ class SenderService : Service() {
                 try { Thread.sleep(1500) } catch (_: InterruptedException) { break }
             } catch (t: Throwable) {
                 if (!running || destroying) break
+                if (wasRateSwitch && Bus.localPlayerFixedFallback) {
+                    LocalPlayerEngine.fixedFallbackActive = true
+                    wasRateSwitch = false
+                    attempt = maxOf(0, attempt - 1)
+                    logEvent(this, "Rate switch transport error (${t.javaClass.simpleName}); falling back to fixed ${Bus.sampleRate} Hz")
+                    try { Thread.sleep(150) } catch (_: InterruptedException) { break }
+                    continue
+                }
                 if (attempt >= maxAttempts) { Bus.txStatus = "Giving up after $maxAttempts attempts. Tap Start streaming again."; break }
                 baseTxStatus = "Connection lost — retrying (attempt $attempt/$maxAttempts): ${t.javaClass.simpleName}"
                 lastTxDetail = ""
@@ -373,6 +400,7 @@ class SenderService : Service() {
                 try { Thread.sleep(2000) } catch (_: InterruptedException) { break }
             }
         }
+        LocalPlayerEngine.fixedFallbackActive = false
         if (!Bus.txStatus.startsWith("Giving up") &&
             !Bus.txStatus.startsWith("Audio capture permission") &&
             !destroying) {
@@ -673,10 +701,43 @@ class SenderService : Service() {
                     }
                 )
             } else if (extSource != null) {
+                val bpExt = encoder == null
+                val extReason = if (bpExt) {
+                    "External PCM (${formatRateKHz(rate)} / ${extSource.bitDepth}-bit)"
+                } else {
+                    "Bluetooth Opus transcoding (${formatRateKHz(rate)})"
+                }
+                fo.broadcastSignalPath(
+                    SignalPathPayload(
+                        bitPerfectTx = bpExt,
+                        sourceKind = "ExternalPlayer",
+                        rateHz = rate,
+                        bitDepth = extSource.bitDepth,
+                        reason = extReason
+                    )
+                )
+                TelemetryStore.updateTx(
+                    bitPerfectTier = if (bpExt) BitPerfectTier.BIT_PERFECT_HAL else BitPerfectTier.NON_BIT_PERFECT,
+                    bitPerfectReason = extReason
+                )
                 Bus.txStatus = baseTxStatus
                 updateNotification(force = true)
                 pumpExternalSource(extSource, rate, wireEncoding, encoder, fo, codecName, protoTag)
             } else {
+                val capReason = "Android AudioPlaybackCapture (${formatRateKHz(rate)})"
+                fo.broadcastSignalPath(
+                    SignalPathPayload(
+                        bitPerfectTx = false,
+                        sourceKind = "SystemAudio",
+                        rateHz = rate,
+                        bitDepth = if (wireEncoding == ENC_PCM_24) 24 else if (wireEncoding == ENC_PCM_FLOAT) 32 else 16,
+                        reason = capReason
+                    )
+                )
+                TelemetryStore.updateTx(
+                    bitPerfectTier = BitPerfectTier.NON_BIT_PERFECT,
+                    bitPerfectReason = capReason
+                )
                 val snapPair = MediaControlListener.snapshotActiveMeta(this)
                 if (snapPair != null) {
                     TelemetryStore.publishTxNowPlaying(snapPair.first)

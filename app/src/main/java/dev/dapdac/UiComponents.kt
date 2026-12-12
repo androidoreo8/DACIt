@@ -589,7 +589,12 @@ fun RxAudioTelemetryCard(title: String = "Audio stream") {
         level = snap.level,
         waveform = snap.waveform,
         kbps = snap.kbps,
-        packetLossPct = snap.packetLossPct
+        packetLossPct = snap.packetLossPct,
+        bitPerfectTier = snap.bitPerfectTier,
+        bitPerfectReason = snap.bitPerfectReason,
+        bufferMs = snap.bufferMs,
+        underrunCount = snap.underrunCount,
+        isTx = false
     )
 }
 
@@ -602,10 +607,16 @@ fun TxAudioTelemetryCard(title: String = "Audio stream") {
         level = snap.level,
         waveform = snap.waveform,
         kbps = snap.kbps,
-        packetLossPct = null
+        packetLossPct = null,
+        bitPerfectTier = snap.bitPerfectTier,
+        bitPerfectReason = snap.bitPerfectReason,
+        bufferMs = snap.bufferMs,
+        underrunCount = snap.underrunCount,
+        isTx = true
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AudioInfoCard(
     title: String = "Audio info",
@@ -613,9 +624,14 @@ fun AudioInfoCard(
     level: Float = 0f,
     waveform: FloatArray? = null,
     kbps: Int = 0,
-    packetLossPct: Float? = null
+    packetLossPct: Float? = null,
+    bitPerfectTier: BitPerfectTier = BitPerfectTier.NON_BIT_PERFECT,
+    bitPerfectReason: String = "",
+    bufferMs: Int = 0,
+    underrunCount: Int = 0,
+    isTx: Boolean = false
 ) = DacCard {
-    val hasTelemetry = kbps > 0 || (packetLossPct != null && packetLossPct > 0f)
+    val hasActive = info.isNotBlank() || kbps > 0 || (packetLossPct != null && packetLossPct > 0f)
     val hasWave = waveform != null && waveform.any { it > 0.005f }
     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -624,33 +640,80 @@ fun AudioInfoCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(title, style = MaterialTheme.typography.titleSmall)
-            if (hasTelemetry) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (kbps > 0) {
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer
-                        ) {
-                            Text(
-                                "$kbps kbps",
-                                style = MonoMetricStyle,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                            )
-                        }
+            if (hasActive) {
+                val (badgeLabel, badgeBg, badgeFg) = when (bitPerfectTier) {
+                    BitPerfectTier.BIT_PERFECT_HAL -> Triple(
+                        if (isTx) "BIT-PERFECT SRC" else "BIT-PERFECT",
+                        MaterialTheme.colorScheme.primaryContainer,
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    BitPerfectTier.DIRECT_HAL -> Triple(
+                        "DIRECT HAL",
+                        MaterialTheme.colorScheme.tertiaryContainer,
+                        MaterialTheme.colorScheme.onTertiaryContainer
+                    )
+                    BitPerfectTier.NON_BIT_PERFECT -> Triple(
+                        if (isTx) "RESAMPLED / DSP" else "OS MIX / DSP",
+                        MaterialTheme.colorScheme.surfaceVariant,
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = badgeBg,
+                    modifier = Modifier.testTag(if (isTx) "tx_bit_perfect_pill" else "rx_bit_perfect_pill")
+                ) {
+                    Text(
+                        badgeLabel,
+                        style = MonoMetricStyle,
+                        color = badgeFg,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+        if (hasActive) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (kbps > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer
+                    ) {
+                        Text(
+                            "$kbps kbps",
+                            style = MonoMetricStyle,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
                     }
-                    if (packetLossPct != null && packetLossPct > 0f) {
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.errorContainer
-                        ) {
-                            Text(
-                                "Loss ${"%.1f".format(packetLossPct)}%",
-                                style = MonoMetricStyle,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                            )
-                        }
+                }
+                if (bufferMs > 0 || underrunCount > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh
+                    ) {
+                        Text(
+                            "Buf ${bufferMs} ms · $underrunCount drops",
+                            style = MonoMetricStyle,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                if (packetLossPct != null && packetLossPct > 0f) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.errorContainer
+                    ) {
+                        Text(
+                            "Loss ${"%.1f".format(packetLossPct)}%",
+                            style = MonoMetricStyle,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
                     }
                 }
             }
@@ -660,6 +723,13 @@ fun AudioInfoCard(
             style = MaterialTheme.typography.bodyMedium,
             color = if (info.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
         )
+        if (bitPerfectReason.isNotBlank() && hasActive) {
+            Text(
+                bitPerfectReason,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
         if (info.isNotBlank() || level > 0.01f || hasWave) {
             AudioLevelMeter(level = level)
             if (waveform != null) {

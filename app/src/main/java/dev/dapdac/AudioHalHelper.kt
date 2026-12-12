@@ -6,12 +6,15 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioMixerAttributes
+import android.media.AudioTrack
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import androidx.annotation.RequiresApi
+import java.util.concurrent.Executor
+import kotlin.math.roundToInt
 
 data class HalReport(
     val summary: String,
@@ -99,6 +102,15 @@ object AudioHalHelper {
                     bitPerfectInfo = "\n  BIT_PERFECT HAL: $bpRates"
                 }
             }
+            val directNote = if (!devBitPerfect && d.type != AudioDeviceInfo.TYPE_TELEPHONY) {
+                val ok48 = probeDirectHalSupport(48000, 16, 2)
+                val ok96_32 = probeDirectHalSupport(96000, 24, 2, useInt32For24Bit = true)
+                when {
+                    ok96_32 -> "\n  Direct PCM HAL: 48k/16 + 96k/32-int supported"
+                    ok48 -> "\n  Direct PCM HAL: 48k/16 supported"
+                    else -> ""
+                }
+            } else ""
             val key = deviceKey(d)
             if (d.type != AudioDeviceInfo.TYPE_TELEPHONY && seenKeys.add(key)) {
                 options.add(
@@ -112,7 +124,7 @@ object AudioHalHelper {
                 )
             }
             sb.append("• $name [$typeStr]\n")
-            sb.append("  Rates: $rates | Encodings: $encs$bitPerfectInfo\n")
+            sb.append("  Rates: $rates | Encodings: $encs$bitPerfectInfo$directNote\n")
         }
 
         val sortedOptions = options.sortedWith(
@@ -240,11 +252,245 @@ object AudioHalHelper {
         return null
     }
 
+    fun probeDirectHalSupport(
+        rate: Int,
+        bitDepth: Int,
+        ch: Int,
+        useInt32For24Bit: Boolean = false
+    ): Boolean {
+        val enc = when (bitDepth) {
+            24 -> if (useInt32For24Bit) {
+                AudioFormat.ENCODING_PCM_32BIT
+            } else if (Build.VERSION.SDK_INT >= 31) {
+                AudioFormat.ENCODING_PCM_24BIT_PACKED
+            } else {
+                AudioFormat.ENCODING_PCM_32BIT
+            }
+            32 -> AudioFormat.ENCODING_PCM_FLOAT
+            else -> AudioFormat.ENCODING_PCM_16BIT
+        }
+        val mask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+        val fmt = runCatching {
+            AudioFormat.Builder()
+                .setEncoding(enc)
+                .setSampleRate(rate)
+                .setChannelMask(mask)
+                .build()
+        }.getOrNull() ?: return false
+        val attr = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                AudioManager.getDirectPlaybackSupport(fmt, attr) != AudioManager.DIRECT_PLAYBACK_NOT_SUPPORTED
+            } else {
+                AudioTrack.isDirectPlaybackSupported(fmt, attr)
+            }
+        }.getOrDefault(false)
+    }
+
+    @RequiresApi(34)
+    fun registerMixerAttributesListener(
+        am: AudioManager,
+        onChanged: (AudioAttributes, AudioDeviceInfo, AudioMixerAttributes?) -> Unit
+    ): AudioManager.OnPreferredMixerAttributesChangedListener? {
+        val listener = AudioManager.OnPreferredMixerAttributesChangedListener { attrs, dev, mixerAttrs ->
+            onChanged(attrs, dev, mixerAttrs)
+        }
+        val exec = Executor { cmd -> mainHandler.post(cmd) }
+        val ok = runCatching { am.addOnPreferredMixerAttributesChangedListener(exec, listener); true }
+            .getOrDefault(false)
+        return if (ok) listener else null
+    }
+
+    @RequiresApi(34)
+    fun unregisterMixerAttributesListener(
+        am: AudioManager,
+        listener: AudioManager.OnPreferredMixerAttributesChangedListener?
+    ) {
+        if (listener == null) return
+        runCatching { am.removeOnPreferredMixerAttributesChangedListener(listener) }
+    }
+
     @RequiresApi(34)
     fun clearBitPerfect(am: AudioManager, dev: AudioDeviceInfo?) {
         if (dev == null) return
         val mediaAttr = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
         runCatching { am.clearPreferredMixerAttributes(mediaAttr, dev) }
+    }
+}
+
+object VolumeSafetyManager {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val lock = Any()
+    private val pluggedHandledKeys = HashSet<String>()
+    private val authorizedVolByKey = HashMap<String, Int>()
+    @Volatile private var lastCapPctApplied = -1
+
+    fun isExternalPluggable(d: AudioDeviceInfo): Boolean =
+        d.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+            d.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+            d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            d.type == AudioDeviceInfo.TYPE_LINE_ANALOG ||
+            d.type == AudioDeviceInfo.TYPE_LINE_DIGITAL ||
+            d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+            d.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+
+    fun refreshHardwareCapabilities(ctx: Context) {
+        val am = runCatching { ctx.getSystemService(AudioManager::class.java) }.getOrNull() ?: return
+        val fixed = runCatching { am.isVolumeFixed }.getOrDefault(false)
+        mainHandler.post { Bus.rxHardwareVolumeFixed = fixed }
+    }
+
+    fun onDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
+        synchronized(lock) {
+            for (d in removed) {
+                val k = AudioHalHelper.deviceKey(d)
+                pluggedHandledKeys.remove(k)
+                authorizedVolByKey.remove(k)
+            }
+        }
+    }
+
+    fun captureCurrentAsAuthorized(ctx: Context, dev: AudioDeviceInfo? = null) {
+        val am = runCatching { ctx.getSystemService(AudioManager::class.java) }.getOrNull() ?: return
+        val devKey = dev?.let { AudioHalHelper.deviceKey(it) } ?: Bus.rxActiveOutputKey.ifBlank { "default" }
+        val maxIdx = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val capIdx = maxOf(1, (maxIdx * Bus.rxVolumeCapPct / 100f).roundToInt()).coerceAtMost(maxIdx)
+        val curIdx = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val safeIdx = if (Bus.rxVolumeLockEnabled) curIdx.coerceAtMost(capIdx) else curIdx
+        synchronized(lock) {
+            authorizedVolByKey[devKey] = safeIdx
+            lastCapPctApplied = Bus.rxVolumeCapPct
+        }
+        if (Bus.rxVolumeLockEnabled && curIdx > safeIdx && !am.isVolumeFixed) {
+            runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, safeIdx, 0) }
+        }
+    }
+
+    fun syncRouteAndApplySafety(
+        ctx: Context,
+        boundDevice: AudioDeviceInfo?,
+        isPlugEvent: Boolean
+    ) {
+        val am = runCatching { ctx.getSystemService(AudioManager::class.java) }.getOrNull() ?: return
+        val hwFixed = runCatching { am.isVolumeFixed }.getOrDefault(false)
+        mainHandler.post { Bus.rxHardwareVolumeFixed = hwFixed }
+
+        val devKey = boundDevice?.let { AudioHalHelper.deviceKey(it) } ?: "default"
+        val externalPlug = boundDevice != null && isExternalPluggable(boundDevice)
+        val maxIdx = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val capIdx = maxOf(1, (maxIdx * Bus.rxVolumeCapPct / 100f).roundToInt()).coerceAtMost(maxIdx)
+
+        synchronized(lock) {
+            if (Bus.rxPlugDefaultVolEnabled && externalPlug &&
+                (isPlugEvent || devKey !in pluggedHandledKeys)
+            ) {
+                pluggedHandledKeys.add(devKey)
+                val targetPct = Bus.rxPlugDefaultVolPct.coerceIn(1, 100).let {
+                    if (Bus.rxVolumeLockEnabled) minOf(it, Bus.rxVolumeCapPct) else it
+                }
+                val useHw = when (Bus.rxPlugVolMode) {
+                    VolumeControlMode.HARDWARE -> !hwFixed
+                    VolumeControlMode.SOFTWARE -> false
+                    VolumeControlMode.AUTO -> !hwFixed
+                }
+                if (useHw) {
+                    val targetIdx = maxOf(1, (maxIdx * targetPct / 100f).roundToInt()).coerceAtMost(capIdx)
+                    runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, targetIdx, 0) }
+                    authorizedVolByKey[devKey] = targetIdx
+                    lastCapPctApplied = Bus.rxVolumeCapPct
+                    mainHandler.post { Bus.rxVolumeGuardNote = "Plug-in HW volume set to $targetPct%" }
+                } else {
+                    mainHandler.post {
+                        Bus.rxSoftwareVolumePct = targetPct
+                        Bus.rxVolumeGuardNote = "Plug-in SW volume set to $targetPct%"
+                    }
+                    val curIdx = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    authorizedVolByKey[devKey] = if (Bus.rxVolumeLockEnabled) curIdx.coerceAtMost(capIdx) else curIdx
+                    lastCapPctApplied = Bus.rxVolumeCapPct
+                }
+                return
+            }
+
+            if (!Bus.rxVolumeLockEnabled) {
+                authorizedVolByKey[devKey] = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                return
+            }
+
+            val curIdx = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val prevAuth = authorizedVolByKey[devKey]
+            if (prevAuth == null) {
+                val safe = curIdx.coerceAtMost(capIdx)
+                if (curIdx > safe && !hwFixed) {
+                    runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, safe, 0) }
+                    mainHandler.post { Bus.rxVolumeGuardNote = "Capped startup spike at ${Bus.rxVolumeCapPct}%" }
+                }
+                authorizedVolByKey[devKey] = safe
+                lastCapPctApplied = Bus.rxVolumeCapPct
+            } else {
+                val allowedMax = minOf(prevAuth, capIdx)
+                if (curIdx > allowedMax && !hwFixed) {
+                    runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, allowedMax, 0) }
+                    mainHandler.post { Bus.rxVolumeGuardNote = "Blocked unexpected spike ($curIdx -> $allowedMax/$maxIdx)" }
+                } else if (curIdx < prevAuth) {
+                    authorizedVolByKey[devKey] = curIdx
+                }
+            }
+            Unit
+        }
+    }
+
+    fun enforceLockAndCap(ctx: Context, boundDevice: AudioDeviceInfo?) {
+        if (!Bus.rxVolumeLockEnabled) return
+        val am = runCatching { ctx.getSystemService(AudioManager::class.java) }.getOrNull() ?: return
+        if (runCatching { am.isVolumeFixed }.getOrDefault(false)) return
+        val devKey = boundDevice?.let { AudioHalHelper.deviceKey(it) } ?: Bus.rxActiveOutputKey.ifBlank { "default" }
+        val maxIdx = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val capIdx = maxOf(1, (maxIdx * Bus.rxVolumeCapPct / 100f).roundToInt()).coerceAtMost(maxIdx)
+        val curIdx = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+
+        synchronized(lock) {
+            val auth = authorizedVolByKey[devKey]
+            val targetCap = if (auth != null) minOf(auth, capIdx) else capIdx
+            if (curIdx > targetCap) {
+                runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, targetCap, 0) }
+                authorizedVolByKey[devKey] = targetCap
+                mainHandler.post { Bus.rxVolumeGuardNote = "Clamped jump ($curIdx -> $targetCap/$maxIdx)" }
+            } else if (auth == null || Bus.rxVolumeCapPct != lastCapPctApplied) {
+                authorizedVolByKey[devKey] = curIdx.coerceAtMost(capIdx)
+                lastCapPctApplied = Bus.rxVolumeCapPct
+            } else if (curIdx < auth) {
+                authorizedVolByKey[devKey] = curIdx
+            }
+            Unit
+        }
+    }
+
+    fun adjustReceiverVolumeSafely(ctx: Context, dir: Int): Pair<Int, Int> {
+        val am = ctx.getSystemService(AudioManager::class.java)
+        val devKey = Bus.rxActiveOutputKey.ifBlank { "default" }
+        val maxIdx = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val capIdx = if (Bus.rxVolumeLockEnabled) {
+            maxOf(1, (maxIdx * Bus.rxVolumeCapPct / 100f).roundToInt()).coerceAtMost(maxIdx)
+        } else maxIdx
+        val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val step = when {
+            dir > 0 -> 1
+            dir < 0 -> -1
+            else -> 0
+        }
+        val next = (cur + step).coerceIn(0, capIdx)
+        synchronized(lock) {
+            authorizedVolByKey[devKey] = next
+            lastCapPctApplied = Bus.rxVolumeCapPct
+        }
+        if (!am.isVolumeFixed && next != cur) {
+            runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0) }
+        }
+        return next to maxIdx
     }
 }
 

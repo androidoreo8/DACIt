@@ -10,6 +10,7 @@ const val EXT_ART = 0x02
 const val EXT_SEEK_POS = 0x03
 const val EXT_PING = 0x04
 const val EXT_PONG = 0x05
+const val EXT_SIGNAL_PATH = 0x06
 
 data class ParsedMetaPayload(
     val title: String,
@@ -20,6 +21,14 @@ data class ParsedMetaPayload(
     val positionMs: Long,
     val isPlaying: Boolean,
     val artHash: String
+)
+
+data class SignalPathPayload(
+    val bitPerfectTx: Boolean = false,
+    val sourceKind: String = "SystemAudio",
+    val rateHz: Int = 48000,
+    val bitDepth: Int = 16,
+    val reason: String = ""
 )
 
 object ControlEnvelope {
@@ -127,6 +136,28 @@ object ControlEnvelope {
         val bb = ByteBuffer.wrap(payload, 0, 16).order(ByteOrder.BIG_ENDIAN)
         return bb.long to bb.long
     }
+
+    fun encodeSignalPath(path: SignalPathPayload): ByteArray {
+        val json = JSONObject().apply {
+            put("bp", path.bitPerfectTx)
+            put("sk", path.sourceKind)
+            put("sr", path.rateHz)
+            put("bd", path.bitDepth)
+            put("rs", path.reason)
+        }.toString().toByteArray(Charsets.UTF_8)
+        return buildFrame(EXT_SIGNAL_PATH, json)
+    }
+
+    fun decodeSignalPath(payload: ByteArray): SignalPathPayload? = runCatching {
+        val o = JSONObject(String(payload, Charsets.UTF_8))
+        SignalPathPayload(
+            bitPerfectTx = o.optBoolean("bp", false),
+            sourceKind = o.optString("sk", "SystemAudio"),
+            rateHz = o.optInt("sr", 48000),
+            bitDepth = o.optInt("bd", 16),
+            reason = o.optString("rs", "")
+        )
+    }.getOrNull()
 }
 
 /**

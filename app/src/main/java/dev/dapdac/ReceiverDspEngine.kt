@@ -31,15 +31,20 @@ class ReceiverDspEngine {
 
     private var cachedVersion = -1
     private var cachedRate = 0
+    private var cachedBiquads: List<BiquadCoeffs> = emptyList()
     private var stages: List<StereoBiquadState> = emptyList()
     private var preampGain = 1.0f
     private var crossfeedMix = 0.0f
     private var crossfeedLpCoeff = 0.1f
     private var crossLpL = 0.0
     private var crossLpR = 0.0
+    private var curLGain = 1.0
+    private var curRGain = 1.0
+    private var gainInitialized = false
 
     companion object {
         fun isAnyDspActive(): Boolean {
+            if (Bus.rxDspBypassTemp) return false
             if (Bus.rxMono || abs(Bus.rxBalance) > 0.02f) return true
             if (Bus.rxCrossfeedPct >= 0.5f) return true
             if (!Bus.rxDspEnabled) return false
@@ -51,7 +56,7 @@ class ReceiverDspEngine {
         }
 
         fun currentEffectiveBiquads(sampleRate: Int = 48000): List<BiquadCoeffs> {
-            if (!Bus.rxDspEnabled) return emptyList()
+            if (Bus.rxDspBypassTemp || !Bus.rxDspEnabled) return emptyList()
             val out = ArrayList<BiquadCoeffs>()
             when (Bus.rxEqMode) {
                 EqMode.GEQ_32 -> {
@@ -80,7 +85,7 @@ class ReceiverDspEngine {
         }
 
         fun effectivePreampDb(sampleRate: Int = 48000): Float {
-            if (!Bus.rxDspEnabled) return 0f
+            if (Bus.rxDspBypassTemp || !Bus.rxDspEnabled) return 0f
             var pre = Bus.rxPreampDb
             if (Bus.rxAutoHeadroom) {
                 val bqs = currentEffectiveBiquads(sampleRate)
@@ -100,30 +105,45 @@ class ReceiverDspEngine {
     private fun syncConfig(sampleRate: Int) {
         val ver = Bus.rxDspVersion
         if (ver == cachedVersion && sampleRate == cachedRate) return
+        val rateChanged = sampleRate != cachedRate
         cachedVersion = ver
         cachedRate = sampleRate
         val bqs = currentEffectiveBiquads(sampleRate)
-        stages = bqs.map { StereoBiquadState(it) }
+        if (rateChanged || bqs != cachedBiquads) {
+            cachedBiquads = bqs
+            stages = bqs.map { StereoBiquadState(it) }
+        }
         val preDb = effectivePreampDb(sampleRate)
         preampGain = 10.0.pow(preDb / 20.0).toFloat()
         crossfeedMix = (Bus.rxCrossfeedPct / 100f).coerceIn(0f, 1f) * 0.38f
         val cutHz = 700.0
         crossfeedLpCoeff = (1.0 - exp(-2.0 * PI * cutHz / sampleRate.toDouble())).toFloat()
-        crossLpL = 0.0
-        crossLpR = 0.0
+        if (rateChanged || crossfeedMix <= 0.001f) {
+            crossLpL = 0.0
+            crossLpR = 0.0
+        }
     }
 
     fun processStereoFloat(interleaved: FloatArray, floatCount: Int, sampleRate: Int) {
         syncConfig(sampleRate)
         val mono = Bus.rxMono
         val bal = Bus.rxBalance.coerceIn(-1f, 1f)
-        val lGain = (if (bal > 0f) 1f - bal else 1f) * preampGain
-        val rGain = (if (bal < 0f) 1f + bal else 1f) * preampGain
+        val targetLGain = ((if (bal > 0f) 1f - bal else 1f) * preampGain).toDouble()
+        val targetRGain = ((if (bal < 0f) 1f + bal else 1f) * preampGain).toDouble()
+        if (!gainInitialized) {
+            curLGain = targetLGain
+            curRGain = targetRGain
+            gainInitialized = true
+        }
+        val gainSmoothCoeff = 1.0 - exp(-1.0 / (0.018 * sampleRate.coerceAtLeast(8000)))
         val hasStages = stages.isNotEmpty()
         val hasCross = crossfeedMix > 0.001f
 
         var i = 0
         while (i + 1 < floatCount) {
+            curLGain += gainSmoothCoeff * (targetLGain - curLGain)
+            curRGain += gainSmoothCoeff * (targetRGain - curRGain)
+
             var l = interleaved[i].toDouble()
             var r = interleaved[i + 1].toDouble()
 
@@ -157,8 +177,8 @@ class ReceiverDspEngine {
                 r = m
             }
 
-            l *= lGain
-            r *= rGain
+            l *= curLGain
+            r *= curRGain
 
             interleaved[i] = if (l > 0.99 || l < -0.99) tanh(l).toFloat() else l.toFloat()
             interleaved[i + 1] = if (r > 0.99 || r < -0.99) tanh(r).toFloat() else r.toFloat()

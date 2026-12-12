@@ -10,6 +10,8 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
@@ -17,12 +19,16 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
+import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.random.Random
 
 data class LocalTrack(
@@ -34,25 +40,34 @@ data class LocalTrack(
     val sampleRateHz: Int,
     val bitDepth: Int,
     val channelCount: Int,
-    val formatTag: String
+    val formatTag: String,
+    val trackGainDb: Float? = null,
+    val trackPeak: Float? = null
 )
 
 object LocalPlayerEngine {
+    class RateSwitchRequiredException(val targetRate: Int, val targetDepth: Int) :
+        RuntimeException("Stream rate switch required: $targetRate Hz / $targetDepth-bit")
+
     val queue = mutableStateListOf<LocalTrack>()
     var currentIndex by mutableIntStateOf(0)
     var playing by mutableStateOf(false)
     var repeatMode by mutableStateOf(RepeatMode.Off)
     var shuffle by mutableStateOf(false)
     var loadingFiles by mutableStateOf(false)
+    var fixedFallbackActive by mutableStateOf(false)
 
     private val trackJumpIndex = AtomicInteger(-1)
     private val pendingSeekMs = AtomicLong(-1L)
-    private val queueChanged = AtomicBoolean(false)
+    private val plannedNextIdx = AtomicInteger(-1)
     @Volatile private var initialized = false
     @Volatile var onMetadataBroadcast: ((NowPlayingSnapshot, ByteArray?) -> Unit)? = null
 
-    fun init(ctx: Context) {
-        if (initialized) return
+    fun init(ctx: Context, onRestored: (() -> Unit)? = null) {
+        if (initialized) {
+            onRestored?.invoke()
+            return
+        }
         initialized = true
         val (uris, rep, shuf) = Prefs.loadPlayerQueue(ctx)
         repeatMode = rep
@@ -61,13 +76,18 @@ object LocalPlayerEngine {
             thread(name = "player-restore", isDaemon = true) {
                 loadingFiles = true
                 val loaded = uris.mapNotNull { u -> inspectTrack(ctx, Uri.parse(u)) }
-                loadingFiles = false
-                if (loaded.isNotEmpty()) {
-                    queue.clear()
-                    queue.addAll(loaded)
-                    if (currentIndex !in queue.indices) currentIndex = 0
+                Handler(Looper.getMainLooper()).post {
+                    loadingFiles = false
+                    if (loaded.isNotEmpty()) {
+                        queue.clear()
+                        queue.addAll(loaded)
+                        if (currentIndex !in queue.indices) currentIndex = 0
+                    }
+                    onRestored?.invoke()
                 }
             }
+        } else {
+            onRestored?.invoke()
         }
     }
 
@@ -236,6 +256,7 @@ object LocalPlayerEngine {
             runCatching { extractor.release() }
         }
 
+        val (rgGainDb, rgPeak) = parseReplayGainTags(ctx, uri)
         val cleanTitle = title.substringBeforeLast('.').ifBlank { title }
         return LocalTrack(
             uriString = uri.toString(),
@@ -246,8 +267,128 @@ object LocalPlayerEngine {
             sampleRateHz = sampleRate.coerceIn(8000, 192000),
             bitDepth = bitDepth,
             channelCount = channels,
-            formatTag = "$mimeTag · ${formatRateKHz(sampleRate)} / ${bitDepth}-bit"
+            formatTag = "$mimeTag · ${formatRateKHz(sampleRate)} / ${bitDepth}-bit",
+            trackGainDb = rgGainDb,
+            trackPeak = rgPeak
         )
+    }
+
+    private fun parseReplayGainTags(ctx: Context, uri: Uri): Pair<Float?, Float?> {
+        return try {
+            ctx.contentResolver.openInputStream(uri)?.use { stream ->
+                val head = ByteArray(4)
+                if (readFully(stream, head, 4) < 4) return null to null
+                if (head[0] == 'f'.code.toByte() && head[1] == 'L'.code.toByte() &&
+                    head[2] == 'a'.code.toByte() && head[3] == 'C'.code.toByte()
+                ) {
+                    return parseFlacReplayGain(stream)
+                }
+                val rest = ByteArray(131_072)
+                val n = stream.read(rest, 0, rest.size).coerceAtLeast(0)
+                val combined = ByteArray(4 + n)
+                System.arraycopy(head, 0, combined, 0, 4)
+                if (n > 0) System.arraycopy(rest, 0, combined, 4, n)
+                scanReplayGainAscii(combined, combined.size)
+            } ?: (null to null)
+        } catch (_: Throwable) {
+            null to null
+        }
+    }
+
+    private fun parseFlacReplayGain(stream: InputStream): Pair<Float?, Float?> {
+        var gainDb: Float? = null
+        var peak: Float? = null
+        val hdr = ByteArray(4)
+        var blocks = 0
+        while (blocks < 32) {
+            blocks++
+            if (readFully(stream, hdr, 4) < 4) break
+            val headerByte = hdr[0].toInt() and 0xFF
+            val isLast = (headerByte and 0x80) != 0
+            val blockType = headerByte and 0x7F
+            val len = ((hdr[1].toInt() and 0xFF) shl 16) or
+                ((hdr[2].toInt() and 0xFF) shl 8) or
+                (hdr[3].toInt() and 0xFF)
+            if (len < 0 || len > 16_000_000) break
+            if (blockType == 4 && len in 8..262_144) {
+                val block = ByteArray(len)
+                if (readFully(stream, block, len) == len) {
+                    val parsed = parseVorbisCommentReplayGain(block)
+                    if (parsed.first != null) gainDb = parsed.first
+                    if (parsed.second != null) peak = parsed.second
+                }
+                break
+            } else {
+                skipFully(stream, len.toLong())
+            }
+            if (isLast) break
+        }
+        return gainDb to peak
+    }
+
+    private fun parseVorbisCommentReplayGain(block: ByteArray): Pair<Float?, Float?> {
+        if (block.size < 8) return null to null
+        val bb = ByteBuffer.wrap(block).order(ByteOrder.LITTLE_ENDIAN)
+        val vendorLen = bb.int
+        if (vendorLen < 0 || 4 + vendorLen + 4 > block.size) return scanReplayGainAscii(block, block.size)
+        bb.position(4 + vendorLen)
+        val count = bb.int.coerceIn(0, 1024)
+        var gainDb: Float? = null
+        var peak: Float? = null
+        repeat(count) {
+            if (bb.remaining() < 4) return gainDb to peak
+            val cLen = bb.int
+            if (cLen <= 0 || cLen > bb.remaining()) return gainDb to peak
+            val strBytes = ByteArray(cLen)
+            bb.get(strBytes)
+            val entry = String(strBytes, Charsets.UTF_8)
+            val eq = entry.indexOf('=')
+            if (eq > 0) {
+                val key = entry.substring(0, eq).trim().uppercase(Locale.US)
+                val value = entry.substring(eq + 1).trim()
+                if (key == "REPLAYGAIN_TRACK_GAIN") {
+                    parseGainDbValue(value)?.let { gainDb = it }
+                } else if (key == "REPLAYGAIN_TRACK_PEAK") {
+                    value.toFloatOrNull()?.takeIf { it > 0f && it <= 4f }?.let { peak = it }
+                }
+            }
+        }
+        return gainDb to peak
+    }
+
+    private fun scanReplayGainAscii(bytes: ByteArray, len: Int): Pair<Float?, Float?> {
+        val text = String(bytes, 0, len.coerceAtMost(bytes.size), Charsets.ISO_8859_1)
+        val gainRegex = Regex("""REPLAYGAIN_TRACK_GAIN[\u0000=:\s]+([+\-]?\d+(?:\.\d+)?)\s*(?:dB)?""", RegexOption.IGNORE_CASE)
+        val peakRegex = Regex("""REPLAYGAIN_TRACK_PEAK[\u0000=:\s]+(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+        val g = gainRegex.find(text)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.coerceIn(-24f, 24f)
+        val p = peakRegex.find(text)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.takeIf { it > 0f && it <= 4f }
+        return g to p
+    }
+
+    private fun parseGainDbValue(raw: String): Float? {
+        val cleaned = raw.replace("dB", "", ignoreCase = true).replace("+", "").trim()
+        return cleaned.toFloatOrNull()?.coerceIn(-24f, 24f)
+    }
+
+    private fun readFully(stream: InputStream, buf: ByteArray, len: Int): Int {
+        var total = 0
+        while (total < len) {
+            val r = stream.read(buf, total, len - total)
+            if (r <= 0) break
+            total += r
+        }
+        return total
+    }
+
+    private fun skipFully(stream: InputStream, bytes: Long) {
+        var rem = bytes
+        val scratch = ByteArray(4096)
+        while (rem > 0) {
+            val step = minOf(rem, scratch.size.toLong()).toInt()
+            val r = stream.read(scratch, 0, step)
+            if (r <= 0) break
+            rem -= r
+        }
     }
 
     private fun queryDisplayName(ctx: Context, uri: Uri): String? {
@@ -276,6 +417,7 @@ object LocalPlayerEngine {
 
     fun removeAt(ctx: Context, index: Int) {
         if (index !in queue.indices) return
+        plannedNextIdx.set(-1)
         queue.removeAt(index)
         if (queue.isEmpty()) {
             currentIndex = 0
@@ -291,6 +433,7 @@ object LocalPlayerEngine {
     }
 
     fun clearQueue(ctx: Context) {
+        plannedNextIdx.set(-1)
         queue.clear()
         currentIndex = 0
         playing = false
@@ -300,6 +443,7 @@ object LocalPlayerEngine {
 
     fun selectTrack(index: Int) {
         if (index !in queue.indices) return
+        plannedNextIdx.set(-1)
         currentIndex = index
         pendingSeekMs.set(-1L)
         trackJumpIndex.set(index)
@@ -354,11 +498,13 @@ object LocalPlayerEngine {
     }
 
     fun toggleShuffle(ctx: Context) {
+        plannedNextIdx.set(-1)
         shuffle = !shuffle
         saveQueueState(ctx)
     }
 
     fun cycleRepeat(ctx: Context) {
+        plannedNextIdx.set(-1)
         repeatMode = when (repeatMode) {
             RepeatMode.Off -> RepeatMode.All
             RepeatMode.All -> RepeatMode.One
@@ -373,18 +519,180 @@ object LocalPlayerEngine {
 
     fun desiredStreamFormat(): Triple<Int, Int, CodecMode> {
         val t = currentTrack() ?: return Triple(Bus.sampleRate, Bus.bitDepth, CodecMode.PCM)
+        val codec = if (Bus.transport == Transport.BLUETOOTH) CodecMode.OPUS else CodecMode.PCM
+        if (!Bus.localPlayerAutoRate || fixedFallbackActive || codec != CodecMode.PCM) {
+            return Triple(Bus.sampleRate, Bus.bitDepth, codec)
+        }
         val rate = t.sampleRateHz.coerceIn(16000, 192000)
         val depth = when (t.bitDepth) {
             24, 32 -> t.bitDepth
             else -> 16
         }
-        val codec = if (Bus.transport == Transport.BLUETOOTH) CodecMode.OPUS else CodecMode.PCM
         return Triple(rate, depth, codec)
+    }
+
+    private class PreparedDecoder(
+        val track: LocalTrack,
+        val extractor: MediaExtractor,
+        val codec: MediaCodec?,
+        val isRawPcm: Boolean,
+        var srcRate: Int,
+        var srcCh: Int,
+        var srcPcmEnc: Int,
+        var inputEof: Boolean,
+        var outputEof: Boolean,
+        var leftoverFloats: FloatArray,
+        var leftoverPos: Int,
+        var initialPosMs: Long,
+        val artPair: Pair<String, ByteArray>?
+    ) {
+        fun release() {
+            try { codec?.stop() } catch (_: Throwable) {}
+            try { codec?.release() } catch (_: Throwable) {}
+            try { extractor.release() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun openPreparedDecoder(
+        ctx: Context,
+        track: LocalTrack,
+        wireEncoding: Int,
+        streamRate: Int
+    ): PreparedDecoder? {
+        var extractor: MediaExtractor? = null
+        var codec: MediaCodec? = null
+        return try {
+            extractor = MediaExtractor().apply { setDataSource(ctx, Uri.parse(track.uriString), null) }
+            var audioTrackIdx = -1
+            var trackFmt: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val f = extractor.getTrackFormat(i)
+                if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                    audioTrackIdx = i
+                    trackFmt = f
+                    break
+                }
+            }
+            if (audioTrackIdx < 0 || trackFmt == null) {
+                extractor.release()
+                return null
+            }
+            extractor.selectTrack(audioTrackIdx)
+            val mime = trackFmt.getString(MediaFormat.KEY_MIME)!!
+            var srcRate = if (trackFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) trackFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else track.sampleRateHz
+            var srcCh = if (trackFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) trackFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2) else track.channelCount
+            var srcPcmEnc = if (Build.VERSION.SDK_INT >= 24 && trackFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                trackFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else AudioFormat.ENCODING_PCM_16BIT
+
+            val isRawPcm = mime == MediaFormat.MIMETYPE_AUDIO_RAW
+            if (!isRawPcm) {
+                if (wireEncoding != ENC_PCM_16 && Build.VERSION.SDK_INT >= 31) {
+                    trackFmt.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_FLOAT)
+                }
+                codec = MediaCodec.createDecoderByType(mime).apply {
+                    configure(trackFmt, null, null, 0)
+                    start()
+                }
+            }
+
+            val artPair = extractArtworkWebp(ctx, track.uriString)
+            var inputEof = false
+            var outputEof = false
+            var initialFloats = FloatArray(0)
+            var initialPosMs = 0L
+            val info = MediaCodec.BufferInfo()
+            val rawBuf = ByteBuffer.allocate(65536)
+            var attempts = 0
+            while (initialFloats.isEmpty() && !outputEof && attempts < 24) {
+                attempts++
+                if (isRawPcm) {
+                    rawBuf.clear()
+                    val read = extractor.readSampleData(rawBuf, 0)
+                    if (read <= 0) {
+                        outputEof = true
+                        break
+                    }
+                    initialPosMs = (extractor.sampleTime / 1000L).coerceAtLeast(0L)
+                    val chunk = ByteArray(read)
+                    rawBuf.get(chunk)
+                    extractor.advance()
+                    val decoded = decodeBytesToStereoFloat(chunk, read, srcCh, srcPcmEnc)
+                    initialFloats = AudioSamples.resampleStereo(decoded, srcRate, streamRate)
+                } else {
+                    val dec = codec!!
+                    if (!inputEof) {
+                        val inIdx = dec.dequeueInputBuffer(2000)
+                        if (inIdx >= 0) {
+                            val inBuf = dec.getInputBuffer(inIdx)!!
+                            inBuf.clear()
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputEof = true
+                            } else {
+                                dec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                    val outIdx = dec.dequeueOutputBuffer(info, 4000)
+                    when {
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val outFmt = dec.outputFormat
+                            if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) srcRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) srcCh = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+                            if (Build.VERSION.SDK_INT >= 24 && outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                                srcPcmEnc = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                            }
+                        }
+                        outIdx >= 0 -> {
+                            val outBuf = dec.getOutputBuffer(outIdx)
+                            if (outBuf != null && info.size > 0) {
+                                outBuf.position(info.offset)
+                                outBuf.limit(info.offset + info.size)
+                                val pcm = ByteArray(info.size)
+                                outBuf.get(pcm)
+                                initialPosMs = (info.presentationTimeUs / 1000L).coerceAtLeast(0L)
+                                val decoded = decodeBytesToStereoFloat(pcm, pcm.size, srcCh, srcPcmEnc)
+                                initialFloats = AudioSamples.resampleStereo(decoded, srcRate, streamRate)
+                            }
+                            dec.releaseOutputBuffer(outIdx, false)
+                            if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                outputEof = true
+                            }
+                        }
+                    }
+                }
+            }
+
+            PreparedDecoder(
+                track = track,
+                extractor = extractor,
+                codec = codec,
+                isRawPcm = isRawPcm,
+                srcRate = srcRate,
+                srcCh = srcCh,
+                srcPcmEnc = srcPcmEnc,
+                inputEof = inputEof,
+                outputEof = outputEof,
+                leftoverFloats = initialFloats,
+                leftoverPos = 0,
+                initialPosMs = initialPosMs,
+                artPair = artPair
+            )
+        } catch (_: Throwable) {
+            try { codec?.stop() } catch (_: Throwable) {}
+            try { codec?.release() } catch (_: Throwable) {}
+            try { extractor?.release() } catch (_: Throwable) {}
+            null
+        }
     }
 
     /**
      * Streams the active queue as raw decoded PCM stereo chunks normalized to [streamRate] and [wireEncoding].
-     * Uses MediaExtractor + MediaCodec directly without AudioPlaybackCapture or MediaProjection.
+     * Uses MediaExtractor + MediaCodec directly without AudioPlaybackCapture or MediaProjection,
+     * pre-buffering matching-format next tracks for gapless transitions.
      */
     fun pumpQueueAudio(
         ctx: Context,
@@ -414,284 +722,507 @@ object LocalPlayerEngine {
         var bytesSinceKbps = 0L
         var lastWaveNs = 0L
 
-        while (isAlive() && fo.sinkCount() > 0) {
-            val jump = trackJumpIndex.getAndSet(-1)
-            if (jump in queue.indices) currentIndex = jump
-            val track = queue.getOrNull(currentIndex) ?: break
+        val streamDepth = when (wireEncoding) {
+            ENC_PCM_FLOAT -> 32
+            ENC_PCM_24 -> 24
+            else -> 16
+        }
 
-            val artPair = extractArtworkWebp(ctx, track.uriString)
-            val artHash = artPair?.first.orEmpty()
-            val artBytes = artPair?.second
-            var currentPosMs = 0L
-            val initialSnap = NowPlayingSnapshot(
-                title = track.title,
-                artist = track.artist,
-                album = track.album,
-                sourceLabel = "Bit-Perfect Player · ${track.formatTag}",
-                durationMs = track.durationMs,
-                positionMs = 0L,
-                isPlaying = playing,
-                artHash = artHash,
-                artBitmap = artBytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
-            )
-            TelemetryStore.publishTxNowPlaying(initialSnap)
-            onMetadataBroadcast?.invoke(initialSnap, artBytes)
-            onStatusLine("${track.title} · ${track.formatTag}")
+        val rgCoeff = (1.0 - Math.exp(-1.0 / (0.020 * streamRate.coerceAtLeast(8000)))).toFloat()
+        var curRgMultiplier = 1f
+        var rgInitialized = false
 
-            var extractor: MediaExtractor? = null
-            var codec: MediaCodec? = null
-            try {
-                extractor = MediaExtractor().apply { setDataSource(ctx, Uri.parse(track.uriString), null) }
-                var audioTrackIdx = -1
-                var trackFmt: MediaFormat? = null
-                for (i in 0 until extractor.trackCount) {
-                    val f = extractor.getTrackFormat(i)
-                    if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
-                        audioTrackIdx = i
-                        trackFmt = f
-                        break
+        val preopenLock = Any()
+        var preopenedNext: PreparedDecoder? = null
+        val preopening = AtomicBoolean(false)
+
+        fun computeRgState(t: LocalTrack): Triple<Boolean, Float, Float> {
+            val enabled = Bus.localPlayerReplayGain && t.trackGainDb != null
+            val rawDb = if (enabled) (t.trackGainDb!! + Bus.localPlayerReplayGainPreampDb) else 0f
+            var target = if (enabled && abs(rawDb) > 0.05f) {
+                10.0.pow(rawDb / 20.0).toFloat()
+            } else {
+                1f
+            }
+            val peak = t.trackPeak
+            if (enabled && peak != null && peak > 0f && target * peak > 0.99f) {
+                target = 0.99f / peak
+            }
+            return Triple(enabled, rawDb, target)
+        }
+
+        try {
+            while (isAlive() && fo.sinkCount() > 0) {
+                val jump = trackJumpIndex.getAndSet(-1)
+                if (jump in queue.indices) currentIndex = jump
+                val track = queue.getOrNull(currentIndex) ?: break
+
+                if (Bus.localPlayerAutoRate && !fixedFallbackActive &&
+                    encoder == null && Bus.transport != Transport.BLUETOOTH
+                ) {
+                    val wantRate = track.sampleRateHz.coerceIn(16000, 192000)
+                    val wantDepth = when (track.bitDepth) {
+                        24, 32 -> track.bitDepth
+                        else -> 16
                     }
-                }
-                if (audioTrackIdx < 0 || trackFmt == null) {
-                    if (!advanceAfterTrack()) break
-                    continue
-                }
-                extractor.selectTrack(audioTrackIdx)
-                val mime = trackFmt.getString(MediaFormat.KEY_MIME)!!
-                var srcRate = if (trackFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) trackFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else track.sampleRateHz
-                var srcCh = if (trackFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) trackFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2) else track.channelCount
-                var srcPcmEnc = if (Build.VERSION.SDK_INT >= 24 && trackFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-                    trackFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
-                } else AudioFormat.ENCODING_PCM_16BIT
-
-                val isRawPcm = mime == MediaFormat.MIMETYPE_AUDIO_RAW
-                if (!isRawPcm) {
-                    // Request high precision output when decoding compressed lossless (FLAC/ALAC) on Android 12+
-                    if (wireEncoding != ENC_PCM_16 && Build.VERSION.SDK_INT >= 31) {
-                        trackFmt.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_FLOAT)
-                    }
-                    codec = MediaCodec.createDecoderByType(mime).apply {
-                        configure(trackFmt, null, null, 0)
-                        start()
+                    if (wantRate != streamRate || wantDepth != streamDepth) {
+                        throw RateSwitchRequiredException(wantRate, wantDepth)
                     }
                 }
 
-                val info = MediaCodec.BufferInfo()
-                var inputEof = false
-                var outputEof = false
-                var lastMetaSyncMs = 0L
-                val rawBuf = ByteBuffer.allocate(65536)
-                var leftoverFloats = FloatArray(0)
-                var leftoverPos = 0
+                plannedNextIdx.set(computeNextIndex())
+                Bus.localPlayerTrackGainDb = track.trackGainDb
 
-                while (isAlive() && fo.sinkCount() > 0 && trackJumpIndex.get() < 0 && !outputEof) {
-                    val seekTarget = pendingSeekMs.getAndSet(-1L)
-                    if (seekTarget >= 0L) {
-                        extractor.seekTo(seekTarget * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                        codec?.flush()
+                var candidatePre = synchronized(preopenLock) {
+                    preopenedNext.also { preopenedNext = null }
+                }
+                if (candidatePre != null && candidatePre.track.uriString != track.uriString) {
+                    candidatePre.release()
+                    candidatePre = null
+                }
+
+                var extractor: MediaExtractor? = candidatePre?.extractor
+                var codec: MediaCodec? = candidatePre?.codec
+                var preopenTriggered = false
+                try {
+                    val isRawPcm: Boolean
+                    var srcRate: Int
+                    var srcCh: Int
+                    var srcPcmEnc: Int
+                    var inputEof: Boolean
+                    var outputEof: Boolean
+                    var leftoverFloats: FloatArray
+                    var leftoverPos: Int
+                    var currentPosMs: Long
+                    val artPair: Pair<String, ByteArray>?
+
+                    if (candidatePre != null) {
+                        isRawPcm = candidatePre.isRawPcm
+                        srcRate = candidatePre.srcRate
+                        srcCh = candidatePre.srcCh
+                        srcPcmEnc = candidatePre.srcPcmEnc
+                        inputEof = candidatePre.inputEof
+                        outputEof = candidatePre.outputEof
+                        leftoverFloats = candidatePre.leftoverFloats
+                        leftoverPos = candidatePre.leftoverPos
+                        currentPosMs = candidatePre.initialPosMs
+                        artPair = candidatePre.artPair
+                        candidatePre = null
+                    } else {
+                        artPair = extractArtworkWebp(ctx, track.uriString)
+                        currentPosMs = 0L
+                        val openedExtractor = MediaExtractor().apply { setDataSource(ctx, Uri.parse(track.uriString), null) }
+                        extractor = openedExtractor
+                        var audioTrackIdx = -1
+                        var trackFmt: MediaFormat? = null
+                        for (i in 0 until openedExtractor.trackCount) {
+                            val f = openedExtractor.getTrackFormat(i)
+                            if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                                audioTrackIdx = i
+                                trackFmt = f
+                                break
+                            }
+                        }
+                        if (audioTrackIdx < 0 || trackFmt == null) {
+                            val nxtIdx = plannedNextIdx.getAndSet(-1)
+                            if (!advanceAfterTrack(nxtIdx)) break
+                            continue
+                        }
+                        openedExtractor.selectTrack(audioTrackIdx)
+                        val mime = trackFmt.getString(MediaFormat.KEY_MIME)!!
+                        srcRate = if (trackFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) trackFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else track.sampleRateHz
+                        srcCh = if (trackFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) trackFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2) else track.channelCount
+                        srcPcmEnc = if (Build.VERSION.SDK_INT >= 24 && trackFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            trackFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        } else AudioFormat.ENCODING_PCM_16BIT
+
+                        isRawPcm = mime == MediaFormat.MIMETYPE_AUDIO_RAW
+                        if (!isRawPcm) {
+                            if (wireEncoding != ENC_PCM_16 && Build.VERSION.SDK_INT >= 31) {
+                                trackFmt.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_FLOAT)
+                            }
+                            codec = MediaCodec.createDecoderByType(mime).apply {
+                                configure(trackFmt, null, null, 0)
+                                start()
+                            }
+                        }
                         inputEof = false
                         outputEof = false
                         leftoverFloats = FloatArray(0)
                         leftoverPos = 0
-                        currentPosMs = seekTarget
-                        val seekSnap = initialSnap.copy(positionMs = currentPosMs, isPlaying = playing)
-                        TelemetryStore.publishTxNowPlaying(seekSnap)
-                        onMetadataBroadcast?.invoke(seekSnap, null)
                     }
 
-                    if (!playing || Bus.txPaused) {
+                    val artHash = artPair?.first.orEmpty()
+                    val artBytes = artPair?.second
+                    val initialSnap = NowPlayingSnapshot(
+                        title = track.title,
+                        artist = track.artist,
+                        album = track.album,
+                        sourceLabel = "Local Player · ${track.formatTag}",
+                        durationMs = track.durationMs,
+                        positionMs = currentPosMs,
+                        isPlaying = playing,
+                        artHash = artHash,
+                        artBitmap = artBytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                    )
+                    TelemetryStore.publishTxNowPlaying(initialSnap)
+                    onMetadataBroadcast?.invoke(initialSnap, artBytes)
+                    onStatusLine("${track.title} · ${track.formatTag}")
+
+                    val trackResampled = srcRate != streamRate
+                    val depthDownconverted = track.bitDepth > streamDepth && encoder == null
+                    var lastBroadcastRgActive: Boolean? = null
+                    var lastBroadcastRgDb = 0f
+                    var txTier = BitPerfectTier.BIT_PERFECT_HAL
+                    var txReason = ""
+
+                    fun syncTxSignalPathIfChanged(rgEnabled: Boolean, rawRgDb: Float) {
+                        val rgActive = rgEnabled && abs(rawRgDb) > 0.05f
+                        if (lastBroadcastRgActive == rgActive && (!rgActive || abs(rawRgDb - lastBroadcastRgDb) < 0.05f)) {
+                            return
+                        }
+                        lastBroadcastRgActive = rgActive
+                        lastBroadcastRgDb = rawRgDb
+                        val bitPerfectTx = encoder == null && !trackResampled && !depthDownconverted && !rgActive && !fixedFallbackActive
+                        txTier = if (bitPerfectTx) BitPerfectTier.BIT_PERFECT_HAL else BitPerfectTier.NON_BIT_PERFECT
+                        txReason = when {
+                            encoder != null -> "Compressed wireless codec active"
+                            fixedFallbackActive -> "Fixed fallback stream @ ${formatRateKHz(streamRate)} / ${streamDepth}-bit"
+                            trackResampled -> "Resampled ${formatRateKHz(srcRate)} -> ${formatRateKHz(streamRate)}"
+                            rgActive -> "ReplayGain ${"%+.1f".format(Locale.US, rawRgDb)} dB applied"
+                            depthDownconverted -> "Truncated ${track.bitDepth}-bit -> ${streamDepth}-bit"
+                            else -> "Native ${formatRateKHz(streamRate)} / ${streamDepth}-bit PCM"
+                        }
+                        val sigPath = SignalPathPayload(
+                            bitPerfectTx = bitPerfectTx,
+                            sourceKind = "LocalPlayer",
+                            rateHz = streamRate,
+                            bitDepth = streamDepth,
+                            reason = txReason
+                        )
+                        fo.broadcastSignalPath(sigPath)
+                        TelemetryStore.updateTx(
+                            info = "${track.formatTag} · Local Player",
+                            bitPerfectTier = txTier,
+                            bitPerfectReason = txReason
+                        )
+                    }
+
+                    val initialRg = computeRgState(track)
+                    if (!rgInitialized) {
+                        curRgMultiplier = initialRg.third
+                        rgInitialized = true
+                    }
+                    syncTxSignalPathIfChanged(initialRg.first, initialRg.second)
+
+                    val info = MediaCodec.BufferInfo()
+                    var lastMetaSyncMs = 0L
+                    val rawBuf = ByteBuffer.allocate(65536)
+
+                    while (isAlive() && fo.sinkCount() > 0 && trackJumpIndex.get() < 0 && !outputEof) {
+                        val seekTarget = pendingSeekMs.getAndSet(-1L)
+                        if (seekTarget >= 0L) {
+                            extractor?.seekTo(seekTarget * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                            codec?.flush()
+                            inputEof = false
+                            outputEof = false
+                            leftoverFloats = FloatArray(0)
+                            leftoverPos = 0
+                            currentPosMs = seekTarget
+                            val seekSnap = initialSnap.copy(positionMs = currentPosMs, isPlaying = playing)
+                            TelemetryStore.publishTxNowPlaying(seekSnap)
+                            onMetadataBroadcast?.invoke(seekSnap, null)
+                        }
+
+                        if (!playing || Bus.txPaused) {
+                            val now = System.nanoTime()
+                            if (now - nextDeadlineNs >= tickNs) {
+                                nextDeadlineNs = now + tickNs
+                                if (encoder != null) {
+                                    val zero16 = ByteArray(framesPerTick * 4)
+                                    encoder.encodePcm16(zero16, zero16.size, currentPosMs * 1000L) { pkt ->
+                                        fo.broadcastAudio(pkt, pkt.size)
+                                    }
+                                } else {
+                                    fo.broadcastAudio(silenceBytes, silenceBytes.size)
+                                }
+                                TelemetryStore.updateTx(level = 0f, kbps = 0, info = "Paused · ${track.title}")
+                            } else {
+                                Thread.sleep(5)
+                            }
+                            continue
+                        }
+
+                        // Trigger gapless pre-buffering near end of current track if next track matches format
+                        val nearEnd = inputEof || (track.durationMs > 0L && track.durationMs - currentPosMs in 1..3000L)
+                        if (nearEnd && !preopenTriggered && !preopening.get()) {
+                            preopenTriggered = true
+                            val nxtIdx = plannedNextIdx.get()
+                            val nxtTrack = queue.getOrNull(nxtIdx)
+                            if (nxtTrack != null) {
+                                val nxtRate = nxtTrack.sampleRateHz.coerceIn(16000, 192000)
+                                val nxtDepth = when (nxtTrack.bitDepth) { 24, 32 -> nxtTrack.bitDepth else -> 16 }
+                                val rateMatches = !Bus.localPlayerAutoRate || fixedFallbackActive ||
+                                    encoder != null || Bus.transport == Transport.BLUETOOTH ||
+                                    (nxtRate == streamRate && nxtDepth == streamDepth)
+                                if (rateMatches && preopening.compareAndSet(false, true)) {
+                                    thread(name = "player-prebuffer", isDaemon = true) {
+                                        try {
+                                            val prep = openPreparedDecoder(ctx, nxtTrack, wireEncoding, streamRate)
+                                            if (prep != null) {
+                                                synchronized(preopenLock) {
+                                                    if (isAlive() && trackJumpIndex.get() < 0 && plannedNextIdx.get() == nxtIdx) {
+                                                        preopenedNext?.release()
+                                                        preopenedNext = prep
+                                                    } else {
+                                                        prep.release()
+                                                    }
+                                                }
+                                            }
+                                        } finally {
+                                            preopening.set(false)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Decode more stereo floats when leftover is exhausted
+                        while (leftoverPos >= leftoverFloats.size && !outputEof) {
+                            if (isRawPcm) {
+                                val ex = extractor!!
+                                rawBuf.clear()
+                                val read = ex.readSampleData(rawBuf, 0)
+                                if (read <= 0) {
+                                    outputEof = true
+                                    break
+                                }
+                                currentPosMs = (ex.sampleTime / 1000L).coerceAtLeast(0L)
+                                val chunk = ByteArray(read)
+                                rawBuf.get(chunk)
+                                ex.advance()
+                                val decoded = decodeBytesToStereoFloat(chunk, read, srcCh, srcPcmEnc)
+                                leftoverFloats = AudioSamples.resampleStereo(decoded, srcRate, streamRate)
+                                leftoverPos = 0
+                            } else {
+                                val ex = extractor!!
+                                val dec = codec!!
+                                if (!inputEof) {
+                                    val inIdx = dec.dequeueInputBuffer(2000)
+                                    if (inIdx >= 0) {
+                                        val inBuf = dec.getInputBuffer(inIdx)!!
+                                        inBuf.clear()
+                                        val sampleSize = ex.readSampleData(inBuf, 0)
+                                        if (sampleSize < 0) {
+                                            dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                            inputEof = true
+                                        } else {
+                                            dec.queueInputBuffer(inIdx, 0, sampleSize, ex.sampleTime, 0)
+                                            ex.advance()
+                                        }
+                                    }
+                                }
+                                val outIdx = dec.dequeueOutputBuffer(info, 4000)
+                                when {
+                                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                        val outFmt = dec.outputFormat
+                                        if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) srcRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                                        if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) srcCh = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+                                        if (Build.VERSION.SDK_INT >= 24 && outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                                            srcPcmEnc = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                                        }
+                                    }
+                                    outIdx >= 0 -> {
+                                        val outBuf = dec.getOutputBuffer(outIdx)
+                                        if (outBuf != null && info.size > 0) {
+                                            outBuf.position(info.offset)
+                                            outBuf.limit(info.offset + info.size)
+                                            val pcm = ByteArray(info.size)
+                                            outBuf.get(pcm)
+                                            currentPosMs = (info.presentationTimeUs / 1000L).coerceAtLeast(0L)
+                                            val decoded = decodeBytesToStereoFloat(pcm, pcm.size, srcCh, srcPcmEnc)
+                                            leftoverFloats = AudioSamples.resampleStereo(decoded, srcRate, streamRate)
+                                            leftoverPos = 0
+                                        }
+                                        dec.releaseOutputBuffer(outIdx, false)
+                                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                            outputEof = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (leftoverPos >= leftoverFloats.size && outputEof) break
+
+                        // Emit fixed 10 ms chunks synchronized to wall monotonic clock
+                        while (leftoverPos < leftoverFloats.size && isAlive() && trackJumpIndex.get() < 0 && pendingSeekMs.get() < 0L) {
+                            if (!playing || Bus.txPaused) break
+                            val take = minOf(framesPerTick * 2, leftoverFloats.size - leftoverPos)
+                            val chunkFloats = leftoverFloats.copyOfRange(leftoverPos, leftoverPos + take)
+                            leftoverPos += take
+
+                            val (rgEnabledNow, rawRgDbNow, targetRgNow) = computeRgState(track)
+                            syncTxSignalPathIfChanged(rgEnabledNow, rawRgDbNow)
+
+                            if (abs(curRgMultiplier - targetRgNow) > 0.0004f || abs(curRgMultiplier - 1f) > 0.001f) {
+                                var fi = 0
+                                while (fi + 1 < take) {
+                                    curRgMultiplier += rgCoeff * (targetRgNow - curRgMultiplier)
+                                    chunkFloats[fi] = (chunkFloats[fi] * curRgMultiplier).coerceIn(-1f, 0.999999f)
+                                    chunkFloats[fi + 1] = (chunkFloats[fi + 1] * curRgMultiplier).coerceIn(-1f, 0.999999f)
+                                    fi += 2
+                                }
+                            } else {
+                                curRgMultiplier = targetRgNow
+                            }
+
+                            val waitNs = nextDeadlineNs - System.nanoTime()
+                            if (waitNs > 1_000_000L) {
+                                Thread.sleep(minOf(waitNs / 1_000_000L, 12L))
+                            }
+                            val chunkDurationNs = ((take / 2).toLong() * 1_000_000_000L) / streamRate
+                            nextDeadlineNs = maxOf(System.nanoTime(), nextDeadlineNs + chunkDurationNs)
+
+                            val outLen: Int
+                            if (encoder != null) {
+                                val pcm16 = floatToPcm16Bytes(chunkFloats, take)
+                                var sent = 0
+                                encoder.encodePcm16(pcm16, pcm16.size, currentPosMs * 1000L) { pkt ->
+                                    fo.broadcastAudio(pkt, pkt.size)
+                                    sent += pkt.size
+                                }
+                                outLen = sent
+                            } else {
+                                val wireBytes = packFloatToWire(chunkFloats, take, wireEncoding)
+                                fo.broadcastAudio(wireBytes, wireBytes.size)
+                                outLen = wireBytes.size
+                            }
+
+                            bytesSinceKbps += outLen
+                            val nowNs = System.nanoTime()
+                            if (nowNs - lastWaveNs >= 45_000_000L) {
+                                lastWaveNs = nowNs
+                                val peakLevel = AudioSamples.peakFloat(chunkFloats, take)
+                                val wave = AudioSamples.waveformFloat(chunkFloats, take)
+                                val curSnap = initialSnap.copy(positionMs = currentPosMs, isPlaying = true)
+                                TelemetryStore.publishTxNowPlaying(curSnap)
+                                TelemetryStore.updateTx(
+                                    level = peakLevel,
+                                    kbps = TelemetryStore.txTelemetry.value.kbps,
+                                    info = "${track.formatTag} · Local Player",
+                                    waveform = wave,
+                                    bitPerfectTier = txTier,
+                                    bitPerfectReason = txReason
+                                )
+                            }
+
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastKbpsMs >= 500L) {
+                                val elapsed = (nowMs - lastKbpsMs).coerceAtLeast(1L)
+                                val kbps = ((bytesSinceKbps * 8L) / elapsed).toInt()
+                                bytesSinceKbps = 0L
+                                lastKbpsMs = nowMs
+                                TelemetryStore.updateTx(kbps = kbps)
+                            }
+                            if (nowMs - lastMetaSyncMs >= 1000L) {
+                                lastMetaSyncMs = nowMs
+                                val curSnap = initialSnap.copy(positionMs = currentPosMs, isPlaying = playing)
+                                onMetadataBroadcast?.invoke(curSnap, null)
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (isAlive()) logCrash(ctx, t)
+                } finally {
+                    try { codec?.stop() } catch (_: Throwable) {}
+                    try { codec?.release() } catch (_: Throwable) {}
+                    try { extractor?.release() } catch (_: Throwable) {}
+                }
+
+                if (!isAlive() || fo.sinkCount() == 0) break
+                if (trackJumpIndex.get() >= 0) {
+                    synchronized(preopenLock) {
+                        preopenedNext?.release()
+                        preopenedNext = null
+                    }
+                    continue
+                }
+                val nextIdx = plannedNextIdx.getAndSet(-1)
+                if (!advanceAfterTrack(nextIdx)) {
+                    synchronized(preopenLock) {
+                        preopenedNext?.release()
+                        preopenedNext = null
+                    }
+                    playing = false
+                    val doneSnap = initialSnapOrEmpty(track).copy(positionMs = track.durationMs, isPlaying = false)
+                    TelemetryStore.publishTxNowPlaying(doneSnap)
+                    onMetadataBroadcast?.invoke(doneSnap, null)
+                    while (isAlive() && !playing && trackJumpIndex.get() < 0) {
                         val now = System.nanoTime()
                         if (now - nextDeadlineNs >= tickNs) {
                             nextDeadlineNs = now + tickNs
                             if (encoder != null) {
                                 val zero16 = ByteArray(framesPerTick * 4)
-                                encoder.encodePcm16(zero16, zero16.size, currentPosMs * 1000L) { pkt ->
-                                    fo.broadcastAudio(pkt, pkt.size)
-                                }
+                                encoder.encodePcm16(zero16, zero16.size, 0L) { pkt -> fo.broadcastAudio(pkt, pkt.size) }
                             } else {
                                 fo.broadcastAudio(silenceBytes, silenceBytes.size)
                             }
-                            TelemetryStore.updateTx(level = 0f, kbps = 0, info = "Paused · ${track.title}")
-                        } else {
-                            Thread.sleep(5)
-                        }
-                        continue
-                    }
-
-                    // Decode more stereo floats when leftover is exhausted
-                    while (leftoverPos >= leftoverFloats.size && !outputEof) {
-                        if (isRawPcm) {
-                            rawBuf.clear()
-                            val read = extractor.readSampleData(rawBuf, 0)
-                            if (read <= 0) {
-                                outputEof = true
-                                break
-                            }
-                            currentPosMs = (extractor.sampleTime / 1000L).coerceAtLeast(0L)
-                            val chunk = ByteArray(read)
-                            rawBuf.get(chunk)
-                            extractor.advance()
-                            val decoded = decodeBytesToStereoFloat(chunk, read, srcCh, srcPcmEnc)
-                            leftoverFloats = AudioSamples.resampleStereo(decoded, srcRate, streamRate)
-                            leftoverPos = 0
-                        } else {
-                            val dec = codec!!
-                            if (!inputEof) {
-                                val inIdx = dec.dequeueInputBuffer(2000)
-                                if (inIdx >= 0) {
-                                    val inBuf = dec.getInputBuffer(inIdx)!!
-                                    inBuf.clear()
-                                    val sampleSize = extractor.readSampleData(inBuf, 0)
-                                    if (sampleSize < 0) {
-                                        dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                        inputEof = true
-                                    } else {
-                                        dec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
-                                        extractor.advance()
-                                    }
-                                }
-                            }
-                            val outIdx = dec.dequeueOutputBuffer(info, 4000)
-                            when {
-                                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                                    val outFmt = dec.outputFormat
-                                    if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) srcRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                                    if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) srcCh = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
-                                    if (Build.VERSION.SDK_INT >= 24 && outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-                                        srcPcmEnc = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
-                                    }
-                                }
-                                outIdx >= 0 -> {
-                                    val outBuf = dec.getOutputBuffer(outIdx)
-                                    if (outBuf != null && info.size > 0) {
-                                        outBuf.position(info.offset)
-                                        outBuf.limit(info.offset + info.size)
-                                        val pcm = ByteArray(info.size)
-                                        outBuf.get(pcm)
-                                        currentPosMs = (info.presentationTimeUs / 1000L).coerceAtLeast(0L)
-                                        val decoded = decodeBytesToStereoFloat(pcm, pcm.size, srcCh, srcPcmEnc)
-                                        leftoverFloats = AudioSamples.resampleStereo(decoded, srcRate, streamRate)
-                                        leftoverPos = 0
-                                    }
-                                    dec.releaseOutputBuffer(outIdx, false)
-                                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                                        outputEof = true
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (leftoverPos >= leftoverFloats.size && outputEof) break
-
-                    // Emit fixed 10 ms chunks synchronized to wall monotonic clock
-                    while (leftoverPos < leftoverFloats.size && isAlive() && trackJumpIndex.get() < 0 && pendingSeekMs.get() < 0L) {
-                        if (!playing || Bus.txPaused) break
-                        val take = minOf(framesPerTick * 2, leftoverFloats.size - leftoverPos)
-                        val chunkFloats = leftoverFloats.copyOfRange(leftoverPos, leftoverPos + take)
-                        leftoverPos += take
-
-                        val waitNs = nextDeadlineNs - System.nanoTime()
-                        if (waitNs > 1_000_000L) {
-                            Thread.sleep(minOf(waitNs / 1_000_000L, 12L))
-                        }
-                        val chunkDurationNs = ((take / 2).toLong() * 1_000_000_000L) / streamRate
-                        nextDeadlineNs = maxOf(System.nanoTime(), nextDeadlineNs + chunkDurationNs)
-
-                        val outLen: Int
-                        if (encoder != null) {
-                            val pcm16 = floatToPcm16Bytes(chunkFloats, take)
-                            var sent = 0
-                            encoder.encodePcm16(pcm16, pcm16.size, currentPosMs * 1000L) { pkt ->
-                                fo.broadcastAudio(pkt, pkt.size)
-                                sent += pkt.size
-                            }
-                            outLen = sent
-                        } else {
-                            val wireBytes = packFloatToWire(chunkFloats, take, wireEncoding)
-                            fo.broadcastAudio(wireBytes, wireBytes.size)
-                            outLen = wireBytes.size
-                        }
-
-                        bytesSinceKbps += outLen
-                        val nowNs = System.nanoTime()
-                        if (nowNs - lastWaveNs >= 45_000_000L) {
-                            lastWaveNs = nowNs
-                            val peak = AudioSamples.peakFloat(chunkFloats, take)
-                            val wave = AudioSamples.waveformFloat(chunkFloats, take)
-                            val curSnap = initialSnap.copy(positionMs = currentPosMs, isPlaying = true)
-                            TelemetryStore.publishTxNowPlaying(curSnap)
-                            TelemetryStore.updateTx(
-                                level = peak,
-                                kbps = TelemetryStore.txTelemetry.value.kbps,
-                                info = "${track.formatTag} · Bit-Perfect Player",
-                                waveform = wave
-                            )
-                        }
-
-                        val nowMs = System.currentTimeMillis()
-                        if (nowMs - lastKbpsMs >= 500L) {
-                            val elapsed = (nowMs - lastKbpsMs).coerceAtLeast(1L)
-                            val kbps = ((bytesSinceKbps * 8L) / elapsed).toInt()
-                            bytesSinceKbps = 0L
-                            lastKbpsMs = nowMs
-                            TelemetryStore.updateTx(kbps = kbps)
-                        }
-                        if (nowMs - lastMetaSyncMs >= 1000L) {
-                            lastMetaSyncMs = nowMs
-                            val curSnap = initialSnap.copy(positionMs = currentPosMs, isPlaying = playing)
-                            onMetadataBroadcast?.invoke(curSnap, null)
-                        }
+                        } else Thread.sleep(10)
                     }
                 }
-            } catch (t: Throwable) {
-                if (isAlive()) logCrash(ctx, t)
-            } finally {
-                try { codec?.stop() } catch (_: Throwable) {}
-                try { codec?.release() } catch (_: Throwable) {}
-                try { extractor?.release() } catch (_: Throwable) {}
             }
-
-            if (!isAlive() || fo.sinkCount() == 0) break
-            if (trackJumpIndex.get() >= 0) continue
-            if (!advanceAfterTrack()) {
-                playing = false
-                val doneSnap = initialSnap.copy(positionMs = track.durationMs, isPlaying = false)
-                TelemetryStore.publishTxNowPlaying(doneSnap)
-                onMetadataBroadcast?.invoke(doneSnap, null)
-                while (isAlive() && !playing && trackJumpIndex.get() < 0) {
-                    val now = System.nanoTime()
-                    if (now - nextDeadlineNs >= tickNs) {
-                        nextDeadlineNs = now + tickNs
-                        if (encoder != null) {
-                            val zero16 = ByteArray(framesPerTick * 4)
-                            encoder.encodePcm16(zero16, zero16.size, currentPosMs * 1000L) { pkt -> fo.broadcastAudio(pkt, pkt.size) }
-                        } else {
-                            fo.broadcastAudio(silenceBytes, silenceBytes.size)
-                        }
-                    } else Thread.sleep(10)
-                }
+        } finally {
+            synchronized(preopenLock) {
+                preopenedNext?.release()
+                preopenedNext = null
             }
         }
     }
 
-    private fun advanceAfterTrack(): Boolean {
-        if (queue.isEmpty()) return false
-        if (repeatMode == RepeatMode.One) return true
+    private fun initialSnapOrEmpty(track: LocalTrack): NowPlayingSnapshot {
+        val cur = TelemetryStore.txNowPlaying.value
+        return if (cur.isActive && cur.title == track.title) cur
+        else NowPlayingSnapshot(
+            title = track.title,
+            artist = track.artist,
+            album = track.album,
+            sourceLabel = "Local Player · ${track.formatTag}",
+            durationMs = track.durationMs,
+            positionMs = track.durationMs,
+            isPlaying = false
+        )
+    }
+
+    private fun computeNextIndex(): Int {
+        if (queue.isEmpty()) return -1
+        if (repeatMode == RepeatMode.One) return currentIndex
         return if (shuffle && queue.size > 1) {
             var r = Random.nextInt(queue.size)
             if (r == currentIndex) r = (r + 1) % queue.size
-            currentIndex = r
-            true
+            r
         } else if (currentIndex + 1 < queue.size) {
-            currentIndex++
-            true
+            currentIndex + 1
         } else if (repeatMode == RepeatMode.All) {
-            currentIndex = 0
-            true
+            0
         } else {
-            false
+            -1
         }
+    }
+
+    private fun advanceAfterTrack(precomputedIdx: Int = -1): Boolean {
+        if (queue.isEmpty()) return false
+        if (repeatMode == RepeatMode.One) return true
+        if (precomputedIdx in queue.indices) {
+            currentIndex = precomputedIdx
+            return true
+        }
+        val next = computeNextIndex()
+        if (next in queue.indices) {
+            currentIndex = next
+            return true
+        }
+        return false
     }
 
     private fun decodeBytesToStereoFloat(bytes: ByteArray, len: Int, ch: Int, pcmEnc: Int): FloatArray = when (pcmEnc) {

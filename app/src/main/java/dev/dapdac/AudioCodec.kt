@@ -305,6 +305,22 @@ object AudioSamples {
         return bi
     }
 
+    /** Packs 24-bit little-endian PCM [b0,b1,b2] into bit-exact 32-bit LE integer [0,b0,b1,b2]. */
+    fun pcm24ToInt32Le(bytes: ByteArray, len: Int, outBytes: ByteArray): Int {
+        val samples = len / 3
+        var src = 0
+        var dst = 0
+        repeat(samples) {
+            outBytes[dst] = 0
+            outBytes[dst + 1] = bytes[src]
+            outBytes[dst + 2] = bytes[src + 1]
+            outBytes[dst + 3] = bytes[src + 2]
+            src += 3
+            dst += 4
+        }
+        return dst
+    }
+
     fun resampleStereo(input: FloatArray, srcRate: Int, dstRate: Int): FloatArray {
         if (srcRate == dstRate || input.size < 4) return input
         val srcFrames = input.size / 2

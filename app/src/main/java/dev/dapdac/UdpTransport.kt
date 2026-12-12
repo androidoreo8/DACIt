@@ -353,6 +353,12 @@ class UdpAudioReceiver(
 
                 var session = sessions[key]
                 if (session == null) {
+                    val hostPrefix = "udp-$host-"
+                    for ((oldKey, oldSession) in sessions) {
+                        if (oldKey != key && oldKey.startsWith(hostPrefix)) {
+                            oldSession.close()
+                        }
+                    }
                     session = UdpSession(key, "$host (UDP)", rate, ch, enc)
                     val prev = sessions.putIfAbsent(key, session)
                     if (prev != null) {

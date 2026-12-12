@@ -105,6 +105,40 @@ fun PlayerScreen(act: MainActivity) {
                         if (Bus.txOn) act.toggleSender()
                         else act.startStream(StreamSourceMode.LocalPlayer)
                     }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        FilterChip(
+                            selected = Bus.localPlayerAutoRate,
+                            onClick = { Bus.localPlayerAutoRate = !Bus.localPlayerAutoRate },
+                            modifier = Modifier.testTag("player_auto_rate_chip"),
+                            label = {
+                                Text(
+                                    if (Bus.localPlayerAutoRate) "Rate: Auto per-track" else "Rate: Fixed ${formatRateKHz(Bus.sampleRate)}",
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        )
+                        FilterChip(
+                            selected = Bus.localPlayerReplayGain,
+                            onClick = { Bus.localPlayerReplayGain = !Bus.localPlayerReplayGain },
+                            modifier = Modifier.testTag("player_replaygain_chip"),
+                            label = {
+                                val rgTag = Bus.localPlayerTrackGainDb?.let { " (%+.1f dB)".format(it) } ?: ""
+                                Text("ReplayGain$rgTag", maxLines = 1, softWrap = false)
+                            }
+                        )
+                    }
+                    if (LocalPlayerEngine.fixedFallbackActive) {
+                        Text(
+                            "Fixed fallback rate active (${formatRateKHz(Bus.sampleRate)}) — stream is resampled, not bit-perfect.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
         }
@@ -126,13 +160,30 @@ fun PlayerScreen(act: MainActivity) {
             item(key = "player_hero") {
                 NowPlayingHeroCard(
                     snapshot = heroSnapshot,
-                    headerLabel = if (Bus.txOn) "Now streaming" else "Up next",
+                    headerLabel = if (Bus.txOn && Bus.streamSourceMode == StreamSourceMode.LocalPlayer) "Now streaming · Gapless" else "Up next",
                     isPaused = !LocalPlayerEngine.playing || !Bus.txOn,
-                    showControls = Bus.txOn && Bus.streamSourceMode == StreamSourceMode.LocalPlayer,
+                    showControls = Bus.txOn || (queue.isNotEmpty() && hasDest),
                     onSeekToMs = { pos -> LocalPlayerEngine.seekToMs(pos) },
-                    onPrevTap = { LocalPlayerEngine.skipPrev() },
-                    onPlayPauseTap = { LocalPlayerEngine.togglePlayPause() },
-                    onNextTap = { LocalPlayerEngine.skipNext() },
+                    onPrevTap = {
+                        if (LocalPlayerEngine.skipPrev() && !Bus.txOn && hasDest) {
+                            act.startStream(StreamSourceMode.LocalPlayer)
+                        }
+                    },
+                    onPlayPauseTap = {
+                        if (!Bus.txOn) {
+                            if (queue.isNotEmpty() && hasDest) {
+                                LocalPlayerEngine.playing = true
+                                act.startStream(StreamSourceMode.LocalPlayer)
+                            }
+                        } else {
+                            LocalPlayerEngine.togglePlayPause()
+                        }
+                    },
+                    onNextTap = {
+                        if (LocalPlayerEngine.skipNext() && !Bus.txOn && hasDest) {
+                            act.startStream(StreamSourceMode.LocalPlayer)
+                        }
+                    },
                     onSeekStep = { fwd, sec -> LocalPlayerEngine.seekRelativeSec(if (fwd) sec else -sec) },
                     onSeekEnd = {},
                     showVolumeButtons = false
@@ -294,6 +345,9 @@ fun PlayerScreen(act: MainActivity) {
                                 if (track.durationMs > 0L) {
                                     append(" · ")
                                     append(formatDurationMs(track.durationMs))
+                                }
+                                track.trackGainDb?.let { g ->
+                                    append(" · RG %+.1f dB".format(g))
                                 }
                             }
                             Text(

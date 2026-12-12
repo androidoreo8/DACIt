@@ -239,6 +239,12 @@ class SenderFanout(
         }
     }
 
+    fun broadcastSignalPath(path: SignalPathPayload) {
+        TelemetryStore.publishTxSignalPath(path)
+        if (!active) return
+        broadcastExtFrame(ControlEnvelope.encodeSignalPath(path))
+    }
+
     fun runLatencyCalibration() {
         if (!active || Bus.isCalibrating) return
         val targetHosts = sinks.filter { it.alive && it.cmdOut != null }.map { it.hostKey }

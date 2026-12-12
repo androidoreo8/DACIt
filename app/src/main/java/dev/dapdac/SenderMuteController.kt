@@ -7,8 +7,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
 class SenderMuteController(private val ctx: Context) {
-    private var prevVol = -1
-    private var mutedByUs = false
+    private val stateLock = Any()
     private val muteEffects = ConcurrentHashMap<Int, DynamicsProcessing>()
     private val knownSessions = ConcurrentHashMap<Int, String>()
     @Volatile private var poller: Thread? = null
@@ -16,46 +15,45 @@ class SenderMuteController(private val ctx: Context) {
     @Volatile private var lastMuteMode = MuteMode.SessionAndMinVol
 
     fun start(isRunning: () -> Boolean) {
-        lastMuteEnabled = Bus.mute
-        lastMuteMode = Bus.muteMode
-        if (Bus.mute) {
-            applyCurrentMuteMode()
-            try { MediaControlListener.muteCurrentSession(ctx, this) } catch (_: Throwable) {}
-        }
-        if (poller != null) return
-        poller = thread(name = "mute-poller") {
-            while (isRunning()) {
-                try {
-                    val curMute = Bus.mute
-                    val curMode = Bus.muteMode
-                    if (curMute) {
-                        val switchedToSessionOnly =
-                            (lastMuteMode == MuteMode.StrictZero || lastMuteMode == MuteMode.SessionAndMinVol) &&
-                                (curMode == MuteMode.SessionOnly || curMode == MuteMode.StrictZeroSessionOnly)
-                        if (!lastMuteEnabled || switchedToSessionOnly || lastMuteMode != curMode) {
-                            if (curMode == MuteMode.SessionOnly || curMode == MuteMode.StrictZeroSessionOnly) {
-                                restoreVolume()
+        synchronized(stateLock) {
+            lastMuteEnabled = Bus.mute
+            lastMuteMode = Bus.muteMode
+            if (Bus.mute) {
+                applyCurrentMuteMode()
+                try { MediaControlListener.muteCurrentSession(ctx, this) } catch (_: Throwable) {}
+            }
+            if (poller != null) return
+            poller = thread(name = "mute-poller") {
+                while (isRunning() && !Thread.currentThread().isInterrupted) {
+                    try {
+                        val curMute = Bus.mute
+                        val curMode = Bus.muteMode
+                        synchronized(stateLock) {
+                            if (curMute) {
+                                val switchedModes = !lastMuteEnabled || lastMuteMode != curMode
+                                if (switchedModes) {
+                                    if (knownSessions.isNotEmpty()) {
+                                        knownSessions.forEach { (sid, pkg) -> attachSessionEffect(sid, pkg) }
+                                    } else {
+                                        try { MediaControlListener.muteCurrentSession(ctx, this@SenderMuteController) } catch (_: Throwable) {}
+                                    }
+                                }
+                                if (curMode == MuteMode.StrictZeroSessionOnly && muteEffects.isEmpty()) {
+                                    try { MediaControlListener.muteCurrentSession(ctx, this@SenderMuteController) } catch (_: Throwable) {}
+                                }
+                                applyCurrentMuteMode()
+                            } else if (lastMuteEnabled) {
+                                // Only release per-session effects; never restore loud phone volume automatically
+                                releaseEffect()
                             }
-                            if (knownSessions.isNotEmpty()) {
-                                knownSessions.forEach { (sid, pkg) -> attachSessionEffect(sid, pkg) }
-                            } else {
-                                try { MediaControlListener.muteCurrentSession(ctx, this) } catch (_: Throwable) {}
-                            }
+                            lastMuteEnabled = curMute
+                            lastMuteMode = curMode
                         }
-                        if (curMode == MuteMode.StrictZeroSessionOnly && muteEffects.isEmpty()) {
-                            try { MediaControlListener.muteCurrentSession(ctx, this) } catch (_: Throwable) {}
-                        }
-                        applyCurrentMuteMode()
-                    } else if (lastMuteEnabled) {
-                        restoreVolume()
-                        releaseEffect()
-                    }
-                    lastMuteEnabled = curMute
-                    lastMuteMode = curMode
-                } catch (_: InterruptedException) {
-                    return@thread
-                } catch (_: Throwable) {}
-                try { Thread.sleep(100) } catch (_: InterruptedException) { return@thread }
+                    } catch (_: InterruptedException) {
+                        return@thread
+                    } catch (_: Throwable) {}
+                    try { Thread.sleep(100) } catch (_: InterruptedException) { return@thread }
+                }
             }
         }
     }
@@ -67,10 +65,6 @@ class SenderMuteController(private val ctx: Context) {
         try {
             val am = ctx.getSystemService(AudioManager::class.java)
             val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            if (!mutedByUs) {
-                prevVol = cur
-                mutedByUs = true
-            }
             val targetMax = if (mode == MuteMode.StrictZero) 0 else 1
             if (cur > targetMax) {
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, targetMax, 0)
@@ -116,21 +110,13 @@ class SenderMuteController(private val ctx: Context) {
         }
     }
 
-    fun restoreVolume() {
-        if (mutedByUs && prevVol >= 0) {
-            try {
-                ctx.getSystemService(AudioManager::class.java)
-                    .setStreamVolume(AudioManager.STREAM_MUSIC, prevVol, 0)
-            } catch (_: Throwable) {}
-        }
-        mutedByUs = false
-    }
-
     fun stop() {
-        try { poller?.interrupt() } catch (_: Throwable) {}
-        poller = null
-        releaseEffect()
-        knownSessions.clear()
-        restoreVolume()
+        synchronized(stateLock) {
+            try { poller?.interrupt() } catch (_: Throwable) {}
+            poller = null
+            releaseEffect()
+            knownSessions.clear()
+            // Keep system STREAM_MUSIC safely at current muted floor to prevent speaker blasts on drop/stop
+        }
     }
 }

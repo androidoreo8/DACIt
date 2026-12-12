@@ -10,12 +10,22 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 
+enum class BitPerfectTier {
+    BIT_PERFECT_HAL,
+    DIRECT_HAL,
+    NON_BIT_PERFECT
+}
+
 data class AudioTelemetrySnapshot(
     val level: Float = 0f,
     val kbps: Int = 0,
     val packetLossPct: Float = 0f,
     val info: String = "",
-    val waveform: FloatArray = FloatArray(32)
+    val waveform: FloatArray = FloatArray(32),
+    val bitPerfectTier: BitPerfectTier = BitPerfectTier.NON_BIT_PERFECT,
+    val bitPerfectReason: String = "",
+    val bufferMs: Int = 0,
+    val underrunCount: Int = 0
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -24,7 +34,11 @@ data class AudioTelemetrySnapshot(
             kbps == other.kbps &&
             packetLossPct == other.packetLossPct &&
             info == other.info &&
-            waveform.contentEquals(other.waveform)
+            waveform.contentEquals(other.waveform) &&
+            bitPerfectTier == other.bitPerfectTier &&
+            bitPerfectReason == other.bitPerfectReason &&
+            bufferMs == other.bufferMs &&
+            underrunCount == other.underrunCount
     }
 
     override fun hashCode(): Int {
@@ -33,6 +47,10 @@ data class AudioTelemetrySnapshot(
         result = 31 * result + packetLossPct.hashCode()
         result = 31 * result + info.hashCode()
         result = 31 * result + waveform.contentHashCode()
+        result = 31 * result + bitPerfectTier.hashCode()
+        result = 31 * result + bitPerfectReason.hashCode()
+        result = 31 * result + bufferMs
+        result = 31 * result + underrunCount
         return result
     }
 }
@@ -75,6 +93,12 @@ object TelemetryStore {
     private val _txNowPlaying = MutableStateFlow(NowPlayingSnapshot())
     val txNowPlaying: StateFlow<NowPlayingSnapshot> = _txNowPlaying.asStateFlow()
 
+    private val _txSignalPath = MutableStateFlow(SignalPathPayload())
+    val txSignalPath: StateFlow<SignalPathPayload> = _txSignalPath.asStateFlow()
+
+    private val _rxSignalPath = MutableStateFlow(SignalPathPayload())
+    val rxSignalPath: StateFlow<SignalPathPayload> = _rxSignalPath.asStateFlow()
+
     private val artLock = Any()
     private var cachedArtHash: String = ""
     private var cachedArtBytes: ByteArray = ByteArray(0)
@@ -86,28 +110,66 @@ object TelemetryStore {
         kbps: Int = _rxTelemetry.value.kbps,
         packetLossPct: Float = _rxTelemetry.value.packetLossPct,
         info: String = _rxTelemetry.value.info,
-        waveform: FloatArray = _rxTelemetry.value.waveform
+        waveform: FloatArray = _rxTelemetry.value.waveform,
+        bitPerfectTier: BitPerfectTier = _rxTelemetry.value.bitPerfectTier,
+        bitPerfectReason: String = _rxTelemetry.value.bitPerfectReason,
+        bufferMs: Int = _rxTelemetry.value.bufferMs,
+        underrunCount: Int = _rxTelemetry.value.underrunCount
     ) {
-        _rxTelemetry.value = AudioTelemetrySnapshot(level, kbps, packetLossPct, info, waveform)
+        _rxTelemetry.value = AudioTelemetrySnapshot(
+            level = level,
+            kbps = kbps,
+            packetLossPct = packetLossPct,
+            info = info,
+            waveform = waveform,
+            bitPerfectTier = bitPerfectTier,
+            bitPerfectReason = bitPerfectReason,
+            bufferMs = bufferMs,
+            underrunCount = underrunCount
+        )
     }
 
     fun resetRx() {
         _rxTelemetry.value = AudioTelemetrySnapshot()
         _rxNowPlaying.value = NowPlayingSnapshot()
+        _rxSignalPath.value = SignalPathPayload()
     }
 
     fun updateTx(
         level: Float = _txTelemetry.value.level,
         kbps: Int = _txTelemetry.value.kbps,
         info: String = _txTelemetry.value.info,
-        waveform: FloatArray = _txTelemetry.value.waveform
+        waveform: FloatArray = _txTelemetry.value.waveform,
+        bitPerfectTier: BitPerfectTier = _txTelemetry.value.bitPerfectTier,
+        bitPerfectReason: String = _txTelemetry.value.bitPerfectReason,
+        bufferMs: Int = _txTelemetry.value.bufferMs,
+        underrunCount: Int = _txTelemetry.value.underrunCount
     ) {
-        _txTelemetry.value = AudioTelemetrySnapshot(level, kbps, 0f, info, waveform)
+        _txTelemetry.value = AudioTelemetrySnapshot(
+            level = level,
+            kbps = kbps,
+            packetLossPct = 0f,
+            info = info,
+            waveform = waveform,
+            bitPerfectTier = bitPerfectTier,
+            bitPerfectReason = bitPerfectReason,
+            bufferMs = bufferMs,
+            underrunCount = underrunCount
+        )
     }
 
     fun resetTx() {
         _txTelemetry.value = AudioTelemetrySnapshot()
         _txNowPlaying.value = NowPlayingSnapshot()
+        _txSignalPath.value = SignalPathPayload()
+    }
+
+    fun publishTxSignalPath(path: SignalPathPayload) {
+        _txSignalPath.value = path
+    }
+
+    fun publishRxSignalPath(path: SignalPathPayload) {
+        _rxSignalPath.value = path
     }
 
     fun publishTxNowPlaying(snapshot: NowPlayingSnapshot) {

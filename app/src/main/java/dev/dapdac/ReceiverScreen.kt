@@ -5,18 +5,31 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ReceiverScreen(act: MainActivity) {
+    var sleepNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Bus.rxSleepDeadlineMs) {
+        while (Bus.rxSleepDeadlineMs > 0L) {
+            sleepNowMs = System.currentTimeMillis()
+            delay(1000L)
+        }
+    }
     val rxNowPlaying by TelemetryStore.rxNowPlaying.collectAsState()
     val acc = act.packageManager.hasSystemFeature("android.hardware.usb.accessory")
     val rxTransportRows = listOf(
@@ -268,8 +281,11 @@ fun ReceiverScreen(act: MainActivity) {
                         val modeLabel = if (Bus.rxEqMode == EqMode.GEQ_32) "32-Band GEQ" else "PEQ: ${Bus.rxPeqProfileName}"
                         Text("Receiver EQ & Crossfeed", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            if (Bus.rxDspEnabled) "$modeLabel · Crossfeed ${Bus.rxCrossfeedPct.roundToInt()}%"
-                            else "EQ bypassed · bit-perfect when Direct HAL is on",
+                            when {
+                                Bus.rxDspBypassTemp -> "A/B Bypass active · flat response"
+                                Bus.rxDspEnabled -> "$modeLabel · Crossfeed ${Bus.rxCrossfeedPct.roundToInt()}%"
+                                else -> "EQ bypassed · bit-perfect when Direct HAL is on"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -279,6 +295,7 @@ fun ReceiverScreen(act: MainActivity) {
                             checked = Bus.rxDspEnabled,
                             onCheckedChange = {
                                 Bus.rxDspEnabled = it
+                                Bus.rxDspBypassTemp = false
                                 Bus.rxDspVersion++
                             },
                             modifier = Modifier.testTag("rx_quick_dsp_switch")
@@ -288,6 +305,124 @@ fun ReceiverScreen(act: MainActivity) {
                             modifier = Modifier.heightIn(min = 48.dp).testTag("rx_tune_eq_button")
                         ) { Text("Tune EQ") }
                     }
+                }
+            }
+        }
+
+        item(key = "rx_sleep_timer") {
+            DacCard {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Sleep timer", style = MaterialTheme.typography.titleSmall)
+                        val remSec = ((Bus.rxSleepDeadlineMs - sleepNowMs) / 1000L).coerceAtLeast(0L)
+                        if (Bus.rxSleepDeadlineMs > 0L) {
+                            Text(
+                                "${remSec / 60}:${"%02d".format(remSec % 60)}",
+                                style = MonoMetricStyle,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        } else if (Bus.rxIdleStopMinutes > 0) {
+                            Text(
+                                "Idle stop: ${Bus.rxIdleStopMinutes}m",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(0 to "Off", 15 to "15m", 30 to "30m", 60 to "60m").forEach { (mins, lbl) ->
+                            FilterChip(
+                                selected = Bus.rxSleepTimerMinutes == mins,
+                                onClick = { ReceiverService.setSleepTimer(mins) },
+                                modifier = Modifier.testTag("rx_sleep_${mins}_chip"),
+                                label = { Text(lbl, maxLines = 1, softWrap = false) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item(key = "rx_volume_guard") {
+            DacCard(modifier = Modifier.testTag("rx_volume_guard_card")) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Output volume & protection", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                buildString {
+                                    append(if (Bus.rxVolumeLockEnabled) "Lock ON · max ${Bus.rxVolumeCapPct}%" else "Lock OFF")
+                                    if (Bus.rxHardwareVolumeFixed) append(" · Fixed HW (SW trim)")
+                                    if (Bus.rxPlugDefaultVolEnabled) append(" · Plug-in ${Bus.rxPlugDefaultVolPct}%")
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (Bus.rxVolumeGuardNote.isNotBlank()) {
+                                Text(
+                                    Bus.rxVolumeGuardNote,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = Bus.rxVolumeLockEnabled,
+                            onCheckedChange = { enabled ->
+                                Bus.rxVolumeLockEnabled = enabled
+                                if (enabled) {
+                                    VolumeSafetyManager.captureCurrentAsAuthorized(act)
+                                }
+                            },
+                            modifier = Modifier.testTag("rx_volume_lock_switch")
+                        )
+                    }
+
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (Bus.rxSoftwareVolumePct >= 100) "Software trim: 100% (Unity · bit-perfect)"
+                            else "Software trim: ${Bus.rxSoftwareVolumePct}%",
+                            style = MonoMetricStyle
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (Bus.rxSoftwareVolumePct < 100) {
+                                TextButton(
+                                    onClick = { Bus.rxSoftwareVolumePct = 100 },
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("rx_sw_unity_button")
+                                ) { Text("Unity", maxLines = 1, softWrap = false) }
+                            }
+                            if (Bus.rxVolumeLockEnabled && !Bus.rxHardwareVolumeFixed) {
+                                OutlinedButton(
+                                    onClick = {
+                                        VolumeSafetyManager.captureCurrentAsAuthorized(act)
+                                        Bus.rxVolumeGuardNote = "Locked at current hardware volume"
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("rx_lock_capture_button")
+                                ) { Text("Lock current", maxLines = 1, softWrap = false) }
+                            }
+                        }
+                    }
+                    Slider(
+                        value = Bus.rxSoftwareVolumePct.toFloat(),
+                        onValueChange = { Bus.rxSoftwareVolumePct = it.roundToInt().coerceIn(0, 100) },
+                        valueRange = 0f..100f,
+                        modifier = Modifier.testTag("rx_sw_volume_slider")
+                    )
                 }
             }
         }
