@@ -1,13 +1,13 @@
-![AI-assisted](https://img.shields.io/badge/AI--assisted-Claude%20Sonnet%205.5%20%2B%20DeepSeek-blueviolet)
+![AI-assisted](https://img.shields.io/badge/AI--assisted-Claude%20Sonnet%205.5%20%2B%20DeepSeek%20%2B%20Gemini%20Hydrogen%204-blueviolet)
 
-# DACIt
+# DACIt (Version 5)
 
-Turn an Android phone, tablet, or dedicated audio player into a USB and wireless DAC replacement for another Android device.
+Turn an Android phone, tablet, or dedicated audio player into a USB and wireless DAC replacement for another Android device — or stream local lossless files bit-perfectly without screen-capture permissions.
 
-- The **receiving device** runs the *Receiver*. Its DAC/AMP (or attached USB DAC dongle) plays the audio.
-- The **source device** runs the *Sender*. It captures audio via screen casting/recording permission and streams it to the Receiver.
+- The **receiving device** runs the *Receiver*. Its DAC/AMP (or attached USB DAC dongle) plays the audio with optional 32-band GEQ / Squig.link PEQ, Bauer crossfeed, and volume-spike protection.
+- The **source device** runs the *Sender* (System Audio capture) or the built-in **Local Player** (direct `MediaExtractor`/`MediaCodec` gapless PCM pipeline with per-track sample-rate switching and ReplayGain).
 
-Works over USB cable, shared Wi-Fi network, USB tethering, Wi-Fi Direct, Bluetooth SPP, or a receiver-hosted hotspot.
+Works over USB cable, shared Wi-Fi network, USB tethering, Wi-Fi Direct, Bluetooth SPP, or a receiver-hosted hotspot. Release v5.0 is the final release build prior to user bug reports and suggestions.
 
 ## Transports
 
@@ -22,7 +22,7 @@ Works over USB cable, shared Wi-Fi network, USB tethering, Wi-Fi Direct, Bluetoo
 ## Setup
 
 1. Install the APK on **both** devices.
-2. Open the app. The receiving device uses the **Receiver** tab. The source device uses the **Sender** tab. Advanced tuning lives in the **Settings** tab.
+2. Open the app. The receiving device uses the **Receiver** tab. The source device uses the **Sender** tab for system audio or the **Player** tab for bit-perfect local files. DSP, USB DAC routing, volume protection, and backup settings live in the **Settings** tab.
 
 ### USB cable
 
@@ -87,15 +87,18 @@ CI builds a debug APK on every push and uploads `DACItV5.apk.zip` as an artifact
 - [x] Wi-Fi Direct
 - [x] Local-only hotspot + Wi-Fi QR
 - [x] Toggle buttons with visible state
-- [x] Adaptive latency buffer
-- [x] DynamicsProcessing mute (broadcast-based)
+- [x] Adaptive jitter buffer + live buffer ms & underrun telemetry
+- [x] DynamicsProcessing mute (broadcast-based) with safe disconnect behavior
 - [x] Notification Listener media controls
 - [x] Sender-side volume controls
 - [x] Physical media button support (foreground + background + long-press seek)
-- [x] Receiver USB DAC dongle auto-routing & bit-perfect support
+- [x] Receiver USB DAC dongle auto-routing, `BIT_PERFECT` (Android 14+), and Vendor SRC-Bypass HAL (Android 10–13+)
 - [x] Dedicated Settings tab & per-transport connection status badges
-- [x] Underrun counter in receiver status
+- [x] Bit-Perfect Local Player (gapless pre-buffering, per-track sample-rate switching with fixed fallback, ReplayGain)
+- [x] Receiver 32-Band GEQ, Squig.link PEQ, Crossfeed, A/B bypass & L/R channel check
+- [x] Volume protection (spike lock/cap, software trim, togglable plug-in HW/SW default volume)
+- [x] Sleep timer, idle auto-stop, and JSON settings/EQ export & import
 
-Claude wholly created the 0.1 and 0.2 versions. Deepseek modified, built, and updated on top of version 0.2 for versions 0.3 and 0.4. I do not take credit for programming or writing any code. I am not a programmer, coding student, or anything similar.
+Claude wholly created the 0.1 and 0.2 versions. DeepSeek modified, built, and updated on top of version 0.2 for versions 0.3 and 0.4. Gemini Hydrogen 4 built Version 5 (final release build before bug reports and suggestions). I do not take credit for programming or writing any code. I am not a programmer, coding student, or anything similar.
 Forks are very much welcome! Suggestions, complaints, and feedback will not be taken too seriously or urgently, sorry.
 If you want to completely copy the source code or assets from this repo, I will not be stopping you, and will not be asking for any kind of credit at all. If anything, feel free! I'd love to see your own implementations and integrations!

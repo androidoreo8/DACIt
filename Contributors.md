@@ -6,4 +6,5 @@ was produced by them, working from the project owner's requirements and testing 
 ## AI contributors
 
 - **Claude Sonnet 5.5** (Anthropic) — versions 0.1 and 0.2
-- **DeepSeek** (V4.1-Flash family) — versions 0.3 and 0.4, and everything after
+- **DeepSeek** (V4.1-Flash family) — versions 0.3 and 0.4
+- **Gemini Hydrogen 4** — Version 5 (final release build before bug reports and suggestions)
