@@ -16,9 +16,11 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(act: MainActivity) {
     var showCaptureAppsDialog by remember { mutableStateOf(false) }
+    var showWindowsDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         AudioHalHelper.inspectOutputHal(act)
+        UsbUacDriver.inspectAttachedDevices(act)
     }
 
     LazyColumn(
@@ -175,6 +177,68 @@ fun SettingsScreen(act: MainActivity) {
                             checked = Bus.rxUsbDacPauseOnUnplug,
                             onCheckedChange = { Bus.rxUsbDacPauseOnUnplug = it },
                             modifier = Modifier.testTag("rx_usb_unplug_pause_switch")
+                        )
+                    }
+                }
+            }
+        }
+
+        item(key = "settings_uac_mdns") {
+            DacCard(modifier = Modifier.testTag("settings_uac_mdns_card")) {
+                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("USB UAC1/UAC2 & mDNS discovery", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        Bus.rxUacDeviceSummary.ifBlank { Bus.rxUacStatus.ifBlank { "No external UAC1/UAC2 USB DAC attached." } },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        FilterChip(
+                            selected = Bus.rxUacEngineMode == UsbEngineMode.Auto,
+                            onClick = { Bus.rxUacEngineMode = UsbEngineMode.Auto; UsbUacDriver.inspectAttachedDevices(act) },
+                            modifier = Modifier.testTag("uac_mode_auto_chip"),
+                            label = { Text("Auto (UAC + HAL)", maxLines = 1, softWrap = false) }
+                        )
+                        FilterChip(
+                            selected = Bus.rxUacEngineMode == UsbEngineMode.AndroidHal,
+                            onClick = { Bus.rxUacEngineMode = UsbEngineMode.AndroidHal; UsbUacDriver.inspectAttachedDevices(act) },
+                            modifier = Modifier.testTag("uac_mode_hal_chip"),
+                            label = { Text("Android HAL only", maxLines = 1, softWrap = false) }
+                        )
+                        FilterChip(
+                            selected = Bus.rxUacEngineMode == UsbEngineMode.UacControl,
+                            onClick = { Bus.rxUacEngineMode = UsbEngineMode.UacControl; UsbUacDriver.inspectAttachedDevices(act) },
+                            modifier = Modifier.testTag("uac_mode_uac_chip"),
+                            label = { Text("UAC Clock + Vol", maxLines = 1, softWrap = false) }
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            UsbUacDriver.requestUsbPermissionForAudioDacs(act) {
+                                AudioHalHelper.inspectOutputHal(act)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("grant_uac_permission_button")
+                    ) { Text("Grant USB UAC Control & Inspect Descriptors") }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("mDNS / DNS-SD Discovery (_dacit._tcp.)", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Advertises & discovers Android and Windows DACIt receivers cleanly across local subnets alongside UDP probes.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = Bus.mdnsEnabled,
+                            onCheckedChange = { Bus.mdnsEnabled = it },
+                            modifier = Modifier.testTag("settings_mdns_switch")
                         )
                     }
                 }
@@ -512,22 +576,33 @@ fun SettingsScreen(act: MainActivity) {
                             modifier = Modifier.testTag("lp_fixed_fallback_switch")
                         )
                     }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text("ReplayGain normalization", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "Reads embedded REPLAYGAIN_TRACK_GAIN tags (disables bit-perfect when scaling audio).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = Bus.localPlayerReplayGain,
-                            onCheckedChange = { Bus.localPlayerReplayGain = it },
-                            modifier = Modifier.testTag("lp_replaygain_switch")
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("ReplayGain normalization mode", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Reads embedded REPLAYGAIN / R128 Track & Album tags across FLAC, MP3, and MP4 (disables bit-perfect when active).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            listOf(
+                                ReplayGainMode.Off to "Off",
+                                ReplayGainMode.Track to "Track",
+                                ReplayGainMode.Album to "Album",
+                                ReplayGainMode.Smart to "Smart (Auto)"
+                            ).forEach { (rgMode, lbl) ->
+                                FilterChip(
+                                    selected = Bus.localPlayerReplayGainMode == rgMode,
+                                    onClick = { Bus.localPlayerReplayGainMode = rgMode },
+                                    modifier = Modifier.testTag("lp_rg_${rgMode.name.lowercase()}_chip"),
+                                    label = { Text(lbl, maxLines = 1, softWrap = false) }
+                                )
+                            }
+                        }
                     }
-                    AnimatedVisibility(visible = Bus.localPlayerReplayGain) {
+                    AnimatedVisibility(visible = Bus.localPlayerReplayGainMode != ReplayGainMode.Off) {
                         Column {
                             Text(
                                 "ReplayGain preamp: ${"%+.1f".format(Bus.localPlayerReplayGainPreampDb)} dB",
@@ -541,6 +616,23 @@ fun SettingsScreen(act: MainActivity) {
                             )
                         }
                     }
+                }
+            }
+        }
+
+        item(key = "settings_windows_companion") {
+            DacCard(modifier = Modifier.testTag("settings_windows_card")) {
+                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Windows PC companion (5 topologies)", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Supports PC -> Android (Net/BT/USB AOA), PC -> Sender USB Bridge -> Receiver, Android -> PC Receiver, and Android -> PC USB OBS/Mixer.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = { showWindowsDialog = true },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("open_windows_guide_button")
+                    ) { Text("View Windows Setup & Device IPs") }
                 }
             }
         }
@@ -560,7 +652,26 @@ fun SettingsScreen(act: MainActivity) {
         }
 
         item(key = "settings_mute_mode") {
-            MuteModeControlCard()
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                MuteModeControlCard()
+                DacCard {
+                    Row(Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Restore speaker volume on deliberate stop", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Off by default for safety. When enabled, tapping Stop on the Sender restores your original speaker level.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = Bus.txRestoreVolumeOnStop,
+                            onCheckedChange = { Bus.txRestoreVolumeOnStop = it },
+                            modifier = Modifier.testTag("settings_restore_vol_stop_switch")
+                        )
+                    }
+                }
+            }
         }
 
         item(key = "settings_wireless_buffer") {
@@ -782,5 +893,8 @@ fun SettingsScreen(act: MainActivity) {
 
     if (showCaptureAppsDialog) {
         CaptureAppsDialog(act = act, onDismiss = { showCaptureAppsDialog = false })
+    }
+    if (showWindowsDialog) {
+        WindowsSetupDialog(onClose = { showWindowsDialog = false })
     }
 }

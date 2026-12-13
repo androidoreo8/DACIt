@@ -50,16 +50,32 @@ fun SenderScreen(act: MainActivity) {
         TransportConnRow(
             name = "Network",
             stateLabel = when {
-                Bus.txOn && (Bus.txConnectedTransport == Transport.NETWORK || Bus.txConnectedTransport == Transport.DIRECT) ->
+                Bus.txOn && Bus.txConnectedTransport == Transport.NETWORK ->
                     Bus.txConnectedDetail.ifBlank { "Connected" }
-                Bus.txOn && (Bus.transport == Transport.NETWORK || Bus.transport == Transport.DIRECT) -> "Connecting"
+                Bus.txOn && Bus.transport == Transport.NETWORK -> "Connecting"
                 netTargets.isNotEmpty() -> "Ready (${netTargets.size})"
                 else -> "Disconnected"
             },
             tone = when {
-                Bus.txOn && (Bus.txConnectedTransport == Transport.NETWORK || Bus.txConnectedTransport == Transport.DIRECT) -> ConnTone.CONNECTED
-                Bus.txOn && (Bus.transport == Transport.NETWORK || Bus.transport == Transport.DIRECT) -> ConnTone.WAITING
+                Bus.txOn && Bus.txConnectedTransport == Transport.NETWORK -> ConnTone.CONNECTED
+                Bus.txOn && Bus.transport == Transport.NETWORK -> ConnTone.WAITING
                 netTargets.isNotEmpty() -> ConnTone.LISTENING
+                else -> ConnTone.OFF
+            }
+        ),
+        TransportConnRow(
+            name = "Direct",
+            stateLabel = when {
+                Bus.txOn && Bus.txConnectedTransport == Transport.DIRECT ->
+                    Bus.txConnectedDetail.ifBlank { "Connected" }
+                Bus.p2pGroupIp.isNotBlank() -> "Peer (${Bus.p2pGroupIp})"
+                Bus.transport == Transport.DIRECT -> Bus.p2pStatus
+                else -> "Off"
+            },
+            tone = when {
+                Bus.txOn && Bus.txConnectedTransport == Transport.DIRECT -> ConnTone.CONNECTED
+                Bus.p2pGroupIp.isNotBlank() -> ConnTone.LISTENING
+                Bus.txOn && Bus.transport == Transport.DIRECT -> ConnTone.WAITING
                 else -> ConnTone.OFF
             }
         ),
@@ -129,6 +145,12 @@ fun SenderScreen(act: MainActivity) {
                             modifier = Modifier.testTag("source_local_player_chip"),
                             label = { Text("Bit-Perfect Player (${LocalPlayerEngine.queue.size})", maxLines = 1, softWrap = false) }
                         )
+                        FilterChip(
+                            selected = Bus.streamSourceMode == StreamSourceMode.UsbPcBridge,
+                            onClick = { Bus.streamSourceMode = StreamSourceMode.UsbPcBridge },
+                            modifier = Modifier.testTag("source_usb_pc_bridge_chip"),
+                            label = { Text("PC USB Bridge -> RX", maxLines = 1, softWrap = false) }
+                        )
                     }
                     if (Bus.streamSourceMode == StreamSourceMode.LocalPlayer) {
                         Row(
@@ -138,7 +160,7 @@ fun SenderScreen(act: MainActivity) {
                         ) {
                             Text(
                                 if (LocalPlayerEngine.queue.isEmpty()) "Queue is empty — add lossless tracks in Player tab."
-                                else "Plays natively via MediaCodec without MediaProjection.",
+                                else "Plays natively without MediaProjection.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f).padding(end = 8.dp)
@@ -148,6 +170,14 @@ fun SenderScreen(act: MainActivity) {
                                 modifier = Modifier.heightIn(min = 48.dp).testTag("tx_open_player_button")
                             ) { Text("Open Player") }
                         }
+                    } else if (Bus.streamSourceMode == StreamSourceMode.UsbPcBridge) {
+                        Text(
+                            Bus.usbPcBridgeStatus.ifBlank {
+                                "Plug Windows PC into this phone's USB port (AOA) to bridge PC audio wirelessly or over Bluetooth to any Receiver."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -276,6 +306,9 @@ fun SenderScreen(act: MainActivity) {
                 TransportChip("Network", Bus.transport == Transport.NETWORK, R.drawable.ic_wifi, "transport_network_chip") {
                     Bus.transport = Transport.NETWORK
                 }
+                TransportChip("Direct", Bus.transport == Transport.DIRECT, R.drawable.ic_wifi, "transport_direct_chip") {
+                    Bus.transport = Transport.DIRECT
+                }
                 TransportChip("Hotspot", Bus.transport == Transport.HOTSPOT, R.drawable.ic_hotspot, "transport_hotspot_chip") {
                     Bus.transport = Transport.HOTSPOT
                 }
@@ -312,6 +345,23 @@ fun SenderScreen(act: MainActivity) {
                         }
 
                         Transport.NETWORK, Transport.DIRECT -> {
+                            if (Bus.transport == Transport.DIRECT) {
+                                Text(
+                                    "Wi-Fi Direct (P2P): ${Bus.p2pStatus}" +
+                                        (Bus.p2pGroupIp.takeIf { it.isNotBlank() }?.let { " · Peer $it" } ?: ""),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        WifiDirectHelper.connect(act) { ip ->
+                                            Bus.directHost = ip
+                                            Bus.target = ip
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("connect_direct_peer_button")
+                                ) { Text("Discover & Connect Wi-Fi Direct Peer") }
+                            }
                             if (Bus.found.isEmpty()) {
                                 Text(
                                     "No Receivers discovered yet. Start the receiver on your target device(s), then scan.",
@@ -327,11 +377,15 @@ fun SenderScreen(act: MainActivity) {
                                     Bus.found.forEach { (n, ip) ->
                                         val selected = Bus.selectedTargets.contains(ip) || Bus.target == ip
                                         val isSaved = Bus.savedReceivers.any { it.host == ip }
+                                        val cap = Bus.foundPeerInfo[ip]
+                                        val osBadge = cap?.os?.let { if (it.contains("Win", true)) " [Win]" else "" }.orEmpty()
+                                        val rateBadge = cap?.maxSampleRateHz?.let { " · ${formatRateKHz(it)}" }.orEmpty()
+                                        val mdnsBadge = if (cap?.viaMdns == true) " · mDNS" else ""
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             FilterChip(
                                                 selected = selected,
                                                 onClick = { act.toggleTargetHost(ip, n) },
-                                                label = { Text("$n · $ip", maxLines = 1, softWrap = false) }
+                                                label = { Text("$n$osBadge · $ip$rateBadge$mdnsBadge", maxLines = 1, softWrap = false) }
                                             )
                                             IconButton(
                                                 onClick = {
@@ -553,14 +607,16 @@ fun SenderScreen(act: MainActivity) {
                             Bus.codec == CodecMode.FLAC -> "FLAC 16-bit · ${formatRateKHz(Bus.sampleRate)}"
                             else -> "PCM ${Bus.bitDepth}-bit · ${formatRateKHz(Bus.sampleRate)}"
                         }
-                        val protoDesc = if (Bus.transport == Transport.NETWORK || Bus.transport == Transport.HOTSPOT) {
+                        val protoDesc = if (Bus.transport == Transport.NETWORK || Bus.transport == Transport.HOTSPOT || Bus.transport == Transport.DIRECT) {
                             if (Bus.useUdpWireless) " · UDP" else " · TCP"
                         } else ""
-                        val filterDesc = if (Bus.streamSourceMode == StreamSourceMode.LocalPlayer) {
-                            "Bit-Perfect Local Queue"
-                        } else buildString {
-                            append(if (Bus.captureMediaOnly) "Music only" else "Media + Games")
-                            if (Bus.capturePackages.isNotEmpty()) append(" (${Bus.capturePackages.size} apps)")
+                        val filterDesc = when (Bus.streamSourceMode) {
+                            StreamSourceMode.LocalPlayer -> "Bit-Perfect Local Queue"
+                            StreamSourceMode.UsbPcBridge -> "Windows PC USB AOA Bridge"
+                            StreamSourceMode.SystemAudio -> buildString {
+                                append(if (Bus.captureMediaOnly) "Music only" else "Media + Games")
+                                if (Bus.capturePackages.isNotEmpty()) append(" (${Bus.capturePackages.size} apps)")
+                            }
                         }
                         Text(
                             "$codecDesc$protoDesc\nSource: $filterDesc",
@@ -589,8 +645,13 @@ fun SenderScreen(act: MainActivity) {
                                     MuteMode.StrictZeroSessionOnly -> "Mode: Strict zero (Session)"
                                     MuteMode.StrictZero -> "Mode: Strict zero (System)"
                                 }
+                                val restoreHint = if (Bus.txRestoreVolumeOnStop) {
+                                    "Applies live & restores volume on deliberate stop"
+                                } else {
+                                    "Applies live; keeps muted floor on stop (opt-in restore)"
+                                }
                                 Text(
-                                    "$modeTitle · Applies live and restores volume on stop",
+                                    "$modeTitle · $restoreHint",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -625,19 +686,22 @@ fun SenderScreen(act: MainActivity) {
         item(key = "tx_start_button") {
             val destReady = when (Bus.transport) {
                 Transport.USB -> Bus.usbSel.isNotBlank()
-                Transport.NETWORK, Transport.DIRECT -> netTargets.isNotEmpty()
+                Transport.NETWORK -> netTargets.isNotEmpty()
+                Transport.DIRECT -> true
                 Transport.HOTSPOT -> Bus.hotspotHost.isNotBlank()
                 Transport.BLUETOOTH -> Bus.hasBluetoothPerm && Bus.btTargetAddress.isNotBlank()
             }
-            val sourceReady = Bus.streamSourceMode == StreamSourceMode.SystemAudio ||
+            val sourceReady = Bus.streamSourceMode != StreamSourceMode.LocalPlayer ||
                 LocalPlayerEngine.queue.isNotEmpty() || DacItEngine.externalPcmSource != null
             ToggleButton(
                 on = Bus.txOn,
                 onLabel = "Streaming — tap to stop",
-                offLabel = if (Bus.streamSourceMode == StreamSourceMode.LocalPlayer && !sourceReady) {
-                    "Queue tracks in Player tab to stream"
-                } else {
-                    "Start streaming"
+                offLabel = when {
+                    Bus.streamSourceMode == StreamSourceMode.LocalPlayer && !sourceReady ->
+                        "Queue tracks in Player tab to stream"
+                    Bus.transport == Transport.DIRECT && netTargets.isEmpty() ->
+                        "Connect Wi-Fi Direct & start streaming"
+                    else -> "Start streaming"
                 },
                 enabled = Bus.txOn || (destReady && sourceReady),
                 testTag = "start_stream_button"

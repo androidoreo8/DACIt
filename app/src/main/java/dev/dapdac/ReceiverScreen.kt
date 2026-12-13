@@ -86,6 +86,19 @@ fun ReceiverScreen(act: MainActivity) {
                 Bus.btOn -> ConnTone.LISTENING
                 else -> ConnTone.OFF
             }
+        ),
+        TransportConnRow(
+            name = "Direct",
+            stateLabel = when {
+                Bus.p2pGroupIp.isNotBlank() -> "GO (${Bus.p2pGroupIp})"
+                Bus.directOn -> Bus.p2pStatus
+                else -> "Off"
+            },
+            tone = when {
+                Bus.p2pGroupIp.isNotBlank() -> ConnTone.CONNECTED
+                Bus.directOn -> ConnTone.LISTENING
+                else -> ConnTone.OFF
+            }
         )
     )
 
@@ -231,6 +244,16 @@ fun ReceiverScreen(act: MainActivity) {
                     offLabel = "Listen (Bluetooth SPP · Opus/AAC)",
                     testTag = "start_bluetooth_button"
                 ) { act.toggleBluetoothListen() }
+
+                ToggleButton(
+                    on = Bus.directOn,
+                    onLabel = "Wi-Fi Direct ON (${Bus.p2pGroupIp.ifBlank { Bus.p2pStatus }})",
+                    offLabel = "Listen (Wi-Fi Direct P2P)",
+                    testTag = "start_direct_button"
+                ) {
+                    if (Bus.directOn) WifiDirectHelper.stopListen()
+                    else WifiDirectHelper.listen(act)
+                }
 
                 if (!Bus.btAdapterEnabled && !Bus.btOn) {
                     Row(
@@ -452,11 +475,19 @@ fun ReceiverScreen(act: MainActivity) {
                             RemapMode.All -> "Media + Vol remapped"
                         }
                         val dacDesc = if (Bus.rxUsbDacAutoRoute) "USB DAC auto" else "System routing"
+                        val maxRateDesc = "Max ${formatRateKHz(Bus.receiverMaxSampleRateHz)}"
                         Text(
-                            "$dacDesc · $bufDesc · $remapDesc",
+                            "$dacDesc · $maxRateDesc · $bufDesc · $remapDesc",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (Bus.rxUacDeviceSummary.isNotBlank()) {
+                            Text(
+                                Bus.rxUacDeviceSummary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                     OutlinedButton(
                         onClick = { act.onTabSelected(3) },

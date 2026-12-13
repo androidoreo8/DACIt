@@ -62,6 +62,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pickLibraryFolderLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            LibraryRepository.addLibraryFolder(this, uri)
+        }
+    }
+
+    private val pickPlaylistLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val fileName = runCatching {
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()?.substringBeforeLast('.')?.takeIf { it.isNotBlank() } ?: "Imported Playlist"
+            LibraryRepository.importM3uOrCue(this, uri, fileName) { matched ->
+                Toast.makeText(
+                    this,
+                    if (matched > 0) "Imported $matched tracks into '$fileName'" else "No indexed library tracks matched $fileName",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
     private val importSquigTxtLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) importSquigFromUri(uri)
     }
@@ -101,6 +124,7 @@ class MainActivity : ComponentActivity() {
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     refreshUsb(force = true)
                     runCatching { AudioHalHelper.inspectOutputHal(this@MainActivity) }
+                    runCatching { UsbUacDriver.inspectAttachedDevices(this@MainActivity) }
                 }
             }
         }
@@ -181,6 +205,8 @@ class MainActivity : ComponentActivity() {
         try { handle(intent) } catch (t: Throwable) { logCrash(this, t) }
         try { checkExistingAccessory() } catch (t: Throwable) { logCrash(this, t) }
         try { restoreReceiverListenerIfWanted() } catch (t: Throwable) { logCrash(this, t) }
+        LibraryRepository.init(this)
+        LocalPlayerEngine.onPlaybackStateRefresh = { ctx -> DacItWidgetProvider.refreshAll(ctx) }
         LocalPlayerEngine.init(this) {
             try { autoReconnectOnStartupIfEnabled() } catch (t: Throwable) { logCrash(this, t) }
         }
@@ -334,6 +360,22 @@ class MainActivity : ComponentActivity() {
             pickAudioFolderLauncher.launch(null)
         } catch (_: Throwable) {
             Toast.makeText(this, "Folder picker unavailable", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun pickLibraryFolder() {
+        try {
+            pickLibraryFolderLauncher.launch(null)
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Library folder picker unavailable", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun pickPlaylistFile() {
+        try {
+            pickPlaylistLauncher.launch(arrayOf("*/*"))
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Playlist picker unavailable", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -594,13 +636,21 @@ class MainActivity : ComponentActivity() {
     private fun handle(i: Intent?) {
         if (i?.action != UsbManager.ACTION_USB_ACCESSORY_ATTACHED) return
         val acc = i.parcelableExtra<UsbAccessory>(UsbManager.EXTRA_ACCESSORY) ?: return
-        startForegroundService(Intent(this, ReceiverService::class.java).putExtra("acc", acc))
+        if (Bus.streamSourceMode == StreamSourceMode.UsbPcBridge && activeTab == 1 && !Bus.rxOn) {
+            startForegroundService(buildSenderIntent(StreamSourceMode.UsbPcBridge).putExtra("usb_acc", acc))
+        } else {
+            startForegroundService(Intent(this, ReceiverService::class.java).putExtra("acc", acc))
+        }
     }
 
     private fun checkExistingAccessory() {
         val um = getSystemService(UsbManager::class.java)
         um.accessoryList?.firstOrNull()?.let { acc ->
-            startForegroundService(Intent(this, ReceiverService::class.java).putExtra("acc", acc))
+            if (Bus.streamSourceMode == StreamSourceMode.UsbPcBridge && activeTab == 1 && !Bus.rxOn) {
+                startForegroundService(buildSenderIntent(StreamSourceMode.UsbPcBridge).putExtra("usb_acc", acc))
+            } else {
+                startForegroundService(Intent(this, ReceiverService::class.java).putExtra("acc", acc))
+            }
         }
     }
 
@@ -652,6 +702,10 @@ class MainActivity : ComponentActivity() {
 
     fun resolvedNetworkTargets(): List<String> {
         val set = LinkedHashSet<String>()
+        if (Bus.transport == Transport.DIRECT) {
+            val p2pIp = Bus.p2pGroupIp.trim().ifBlank { Bus.directHost.trim() }
+            if (p2pIp.isNotBlank()) set.add(p2pIp)
+        }
         Bus.selectedTargets.map { it.trim() }.filter { it.isNotBlank() }.forEach { set.add(it) }
         val typed = Bus.target.trim()
         if (set.isEmpty() && typed.isNotBlank()) set.add(typed)
@@ -682,6 +736,7 @@ class MainActivity : ComponentActivity() {
             startForegroundService(i)
             physicalMediaSession?.isActive = false
         }
+        DacItWidgetProvider.refreshAll(this)
     }
 
     fun toggleHotspot() {
@@ -773,7 +828,8 @@ class MainActivity : ComponentActivity() {
             Bus.senderExtSink = null
             Bus.senderInfo = ""
             TelemetryStore.resetTx()
-            stopService(Intent(this, SenderService::class.java))
+            SenderService.requestCleanStop(this)
+            DacItWidgetProvider.refreshAll(this)
         } else startStream()
     }
 
@@ -783,13 +839,15 @@ class MainActivity : ComponentActivity() {
             Bus.streamSourceMode = forceSourceMode
             Prefs.scheduleSave(this)
         }
+        LocalPlayerEngine.stopStandalonePlayback()
         val isLocal = mode == StreamSourceMode.LocalPlayer && DacItEngine.externalPcmSource == null
+        val isBridge = mode == StreamSourceMode.UsbPcBridge
         if (isLocal && LocalPlayerEngine.queue.isEmpty()) {
             Toast.makeText(this, "Add audio files in the Player tab first", Toast.LENGTH_SHORT).show()
             onTabSelected(2)
             return
         }
-        if (!isLocal && !hasAudioPermission(this)) {
+        if (!isLocal && !isBridge && !hasAudioPermission(this)) {
             refreshPermissionState(this)
             Bus.txStatus = "Audio capture permission required"
             requestMissingPermissions()
@@ -797,11 +855,20 @@ class MainActivity : ComponentActivity() {
         }
 
         fun proceedTransportReady() {
-            if (isLocal || DacItEngine.externalPcmSource != null) {
-                startForegroundService(buildSenderIntent(StreamSourceMode.LocalPlayer))
-            } else {
-                launchProjection()
+            when {
+                isBridge -> {
+                    val bridgeIntent = buildSenderIntent(StreamSourceMode.UsbPcBridge)
+                    getSystemService(UsbManager::class.java).accessoryList?.firstOrNull()?.let {
+                        bridgeIntent.putExtra("usb_acc", it)
+                    }
+                    startForegroundService(bridgeIntent)
+                }
+                isLocal || DacItEngine.externalPcmSource != null -> {
+                    startForegroundService(buildSenderIntent(StreamSourceMode.LocalPlayer))
+                }
+                else -> launchProjection()
             }
+            DacItWidgetProvider.refreshAll(this)
         }
 
         when (Bus.transport) {
@@ -821,7 +888,18 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            Transport.NETWORK, Transport.DIRECT -> {
+            Transport.DIRECT -> {
+                if (resolvedNetworkTargets().isNotEmpty()) {
+                    proceedTransportReady()
+                } else {
+                    WifiDirectHelper.connect(this) { ip ->
+                        Bus.directHost = ip
+                        Bus.target = ip
+                        proceedTransportReady()
+                    }
+                }
+            }
+            Transport.NETWORK -> {
                 if (resolvedNetworkTargets().isEmpty()) { Bus.txStatus = "Enter or select a receiver address"; return }
                 proceedTransportReady()
             }
@@ -849,19 +927,20 @@ fun App(act: MainActivity) {
             listOf(
                 Bus.sampleRate, Bus.bitDepth, Bus.codec, Bus.codecBitrate,
                 Bus.captureMediaOnly, Bus.useUdpWireless, Bus.bufferMode, Bus.customBufferMs,
-                Bus.mute, Bus.muteMode, Bus.remapButtons, Bus.rxRemap,
+                Bus.mute, Bus.muteMode, Bus.txRestoreVolumeOnStop, Bus.remapButtons, Bus.rxRemap,
                 Bus.rxAutoResetVolume, Bus.rxVolumeLockEnabled, Bus.rxVolumeCapPct,
                 Bus.rxPlugDefaultVolEnabled, Bus.rxPlugDefaultVolPct, Bus.rxPlugVolMode,
-                Bus.rxSoftwareVolumePct, Bus.rxDirectHal, Bus.rxVendorDirectHal, Bus.rxBootStart,
-                Bus.rxBalance, Bus.rxMono, Bus.seekExponential, Bus.seekStepSec,
+                Bus.rxSoftwareVolumePct, Bus.rxDirectHal, Bus.rxVendorDirectHal, Bus.rxUacEngineMode,
+                Bus.rxBootStart, Bus.rxBalance, Bus.rxMono, Bus.seekExponential, Bus.seekStepSec,
                 Bus.seekRepeatMs, Bus.seekProtocol, Bus.rxUsbDacAutoRoute,
                 Bus.rxOutputDeviceKey, Bus.rxUsbDacPauseOnUnplug, Bus.transport,
-                Bus.hotspotHost, Bus.target, Bus.usbSel, Bus.btTargetAddress,
-                Bus.autoReconnectStartup, Bus.streamSourceMode,
+                Bus.hotspotHost, Bus.directHost, Bus.target, Bus.usbSel, Bus.btTargetAddress,
+                Bus.autoReconnectStartup, Bus.streamSourceMode, Bus.senderAutoMatchRate,
                 Bus.rxDspEnabled, Bus.rxEqMode, Bus.rxPreampDb, Bus.rxAutoHeadroom,
                 Bus.rxCrossfeedPct, Bus.rxDspVersion, Bus.rxAutoDacProfile, Bus.pinnedTilePresetId,
                 Bus.rxIdleStopMinutes, Bus.localPlayerAutoRate, Bus.localPlayerFixedFallback,
-                Bus.localPlayerReplayGain, Bus.localPlayerReplayGainPreampDb
+                Bus.localPlayerReplayGainMode, Bus.localPlayerReplayGainPreampDb,
+                Bus.localOutputTarget, Bus.mdnsEnabled, Bus.libraryFolderUris.size
             )
         }.drop(1).collect {
             Prefs.scheduleSave(act)

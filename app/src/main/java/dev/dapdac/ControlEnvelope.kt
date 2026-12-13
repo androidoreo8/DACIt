@@ -11,6 +11,9 @@ const val EXT_SEEK_POS = 0x03
 const val EXT_PING = 0x04
 const val EXT_PONG = 0x05
 const val EXT_SIGNAL_PATH = 0x06
+const val EXT_CAPABILITIES = 0x07
+const val EXT_RATE_NEGOTIATE = 0x08
+const val EXT_CLOCK_SYNC = 0x09
 
 data class ParsedMetaPayload(
     val title: String,
@@ -29,6 +32,30 @@ data class SignalPathPayload(
     val rateHz: Int = 48000,
     val bitDepth: Int = 16,
     val reason: String = ""
+)
+
+data class CapabilitiesPayload(
+    val os: String = "Android",
+    val maxRateHz: Int = 192000,
+    val supportedRates: List<Int> = listOf(44100, 48000, 88200, 96000, 176400, 192000),
+    val supportsBitPerfect: Boolean = false,
+    val supportsUacControl: Boolean = false,
+    val supportsDop: Boolean = false,
+    val activeOutLabel: String = ""
+)
+
+data class RateNegotiatePayload(
+    val requestedRateHz: Int,
+    val requestedBitDepth: Int,
+    val preferDoP: Boolean = false,
+    val grantedRateHz: Int = requestedRateHz,
+    val reason: String = ""
+)
+
+data class ClockSyncPayload(
+    val senderClockNs: Long,
+    val targetDriftPpm: Float = 0f,
+    val nominalRateHz: Int = 48000
 )
 
 object ControlEnvelope {
@@ -156,6 +183,83 @@ object ControlEnvelope {
             rateHz = o.optInt("sr", 48000),
             bitDepth = o.optInt("bd", 16),
             reason = o.optString("rs", "")
+        )
+    }.getOrNull()
+
+    fun encodeCapabilities(cap: CapabilitiesPayload): ByteArray {
+        val ratesArr = org.json.JSONArray()
+        cap.supportedRates.forEach { ratesArr.put(it) }
+        val json = JSONObject().apply {
+            put("os", cap.os)
+            put("maxSr", cap.maxRateHz)
+            put("rates", ratesArr)
+            put("bp", cap.supportsBitPerfect)
+            put("uac", cap.supportsUacControl)
+            put("dop", cap.supportsDop)
+            put("out", cap.activeOutLabel)
+        }.toString().toByteArray(Charsets.UTF_8)
+        return buildFrame(EXT_CAPABILITIES, json)
+    }
+
+    fun decodeCapabilities(payload: ByteArray): CapabilitiesPayload? = runCatching {
+        val o = JSONObject(String(payload, Charsets.UTF_8))
+        val arr = o.optJSONArray("rates")
+        val rates = buildList {
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optInt(i, 0)
+                    if (v in 8000..768000) add(v)
+                }
+            }
+        }.ifEmpty { listOf(44100, 48000, 88200, 96000, 176400, 192000) }
+        CapabilitiesPayload(
+            os = o.optString("os", "Android"),
+            maxRateHz = o.optInt("maxSr", rates.maxOrNull() ?: 192000).coerceIn(8000, 768000),
+            supportedRates = rates.distinct().sorted(),
+            supportsBitPerfect = o.optBoolean("bp", false),
+            supportsUacControl = o.optBoolean("uac", false),
+            supportsDop = o.optBoolean("dop", false),
+            activeOutLabel = o.optString("out", "")
+        )
+    }.getOrNull()
+
+    fun encodeRateNegotiate(req: RateNegotiatePayload): ByteArray {
+        val json = JSONObject().apply {
+            put("reqSr", req.requestedRateHz)
+            put("reqBd", req.requestedBitDepth)
+            put("dop", req.preferDoP)
+            put("grSr", req.grantedRateHz)
+            put("rs", req.reason)
+        }.toString().toByteArray(Charsets.UTF_8)
+        return buildFrame(EXT_RATE_NEGOTIATE, json)
+    }
+
+    fun decodeRateNegotiate(payload: ByteArray): RateNegotiatePayload? = runCatching {
+        val o = JSONObject(String(payload, Charsets.UTF_8))
+        RateNegotiatePayload(
+            requestedRateHz = o.optInt("reqSr", 48000).coerceIn(8000, 768000),
+            requestedBitDepth = o.optInt("reqBd", 16).coerceIn(16, 32),
+            preferDoP = o.optBoolean("dop", false),
+            grantedRateHz = o.optInt("grSr", o.optInt("reqSr", 48000)).coerceIn(8000, 768000),
+            reason = o.optString("rs", "")
+        )
+    }.getOrNull()
+
+    fun encodeClockSync(sync: ClockSyncPayload): ByteArray {
+        val json = JSONObject().apply {
+            put("ns", sync.senderClockNs)
+            put("ppm", sync.targetDriftPpm.toDouble())
+            put("sr", sync.nominalRateHz)
+        }.toString().toByteArray(Charsets.UTF_8)
+        return buildFrame(EXT_CLOCK_SYNC, json)
+    }
+
+    fun decodeClockSync(payload: ByteArray): ClockSyncPayload? = runCatching {
+        val o = JSONObject(String(payload, Charsets.UTF_8))
+        ClockSyncPayload(
+            senderClockNs = o.optLong("ns", 0L),
+            targetDriftPpm = o.optDouble("ppm", 0.0).toFloat(),
+            nominalRateHz = o.optInt("sr", 48000)
         )
     }.getOrNull()
 }

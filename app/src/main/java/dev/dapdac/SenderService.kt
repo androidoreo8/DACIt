@@ -22,8 +22,13 @@ import android.media.AudioRecord
 import android.media.audiofx.AudioEffect
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.hardware.usb.UsbAccessory
+import android.hardware.usb.UsbManager
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import androidx.core.content.ContextCompat
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -40,6 +45,11 @@ class SenderService : Service() {
         const val ACTION_TOGGLE_PAUSE = "dev.dapdac.TX_TOGGLE_PAUSE"
         const val ACTION_TOGGLE_MUTE = "dev.dapdac.TX_TOGGLE_MUTE"
         const val ACTION_STOP = "dev.dapdac.TX_STOP"
+
+        fun requestCleanStop(ctx: Context) {
+            activeInstance?.cleanStopRequested = true
+            ctx.stopService(Intent(ctx, SenderService::class.java))
+        }
 
         fun onSourcePlaybackChanged(playing: Boolean, pkg: String) {
             val svc = activeInstance ?: return
@@ -65,10 +75,12 @@ class SenderService : Service() {
 
     @Volatile private var running = false
     @Volatile private var destroying = false
+    @Volatile private var cleanStopRequested = false
     @Volatile private var activeSourceMode: StreamSourceMode = StreamSourceMode.SystemAudio
     private lateinit var muteController: SenderMuteController
     private var fanout: SenderFanout? = null
     private var projection: MediaProjection? = null
+    @Volatile private var usbBridgeOut: OutputStream? = null
     private val powerLocks = PowerLocks("Sender")
     @Volatile private var activeTransport: Transport = Transport.USB
     @Volatile private var attempts = 0
@@ -112,17 +124,21 @@ class SenderService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
+                cleanStopRequested = true
                 stopSelf()
                 return START_NOT_STICKY
             }
         }
 
         try {
+            cleanStopRequested = false
             val srcModeStr = i.getStringExtra("source_mode")
             val hasExternalSource = DacItEngine.externalPcmSource != null
             val sourceMode = when {
+                srcModeStr == StreamSourceMode.UsbPcBridge.name -> StreamSourceMode.UsbPcBridge
                 srcModeStr == StreamSourceMode.LocalPlayer.name -> StreamSourceMode.LocalPlayer
                 srcModeStr == StreamSourceMode.SystemAudio.name -> StreamSourceMode.SystemAudio
+                Bus.streamSourceMode == StreamSourceMode.UsbPcBridge -> StreamSourceMode.UsbPcBridge
                 hasExternalSource || Bus.streamSourceMode == StreamSourceMode.LocalPlayer -> StreamSourceMode.LocalPlayer
                 else -> StreamSourceMode.SystemAudio
             }
@@ -152,10 +168,16 @@ class SenderService : Service() {
                 .ifEmpty { listOfNotNull(i.getStringExtra("host")?.takeIf { it.isNotBlank() }) }
             val usb = i.getStringExtra("usb")
             val btAddress = i.getStringExtra("bt_addr")
-            val rate = when (Bus.sampleRate) {
-                96000, 48000, 44100, 32000, 24000, 16000 -> Bus.sampleRate
-                else -> 48000
-            }
+            val bridgeAcc: UsbAccessory? = if (sourceMode == StreamSourceMode.UsbPcBridge) {
+                i.parcelableExtra<UsbAccessory>("usb_acc")
+                    ?: getSystemService(UsbManager::class.java).accessoryList?.firstOrNull()
+            } else null
+
+            val rate = if (Bus.sampleRate in AudioHalHelper.ALL_PCM_RATES ||
+                Bus.sampleRate in listOf(16000, 24000, 32000)
+            ) {
+                Bus.sampleRate
+            } else 48000
 
             var mp: MediaProjection? = null
             if (sourceMode == StreamSourceMode.SystemAudio) {
@@ -203,7 +225,7 @@ class SenderService : Service() {
 
             thread(name = "tx-reconnect") {
                 try {
-                    reconnectLoop(mp, sourceMode, transport, hosts, usb, btAddress, rate)
+                    reconnectLoop(mp, sourceMode, transport, hosts, usb, btAddress, bridgeAcc, rate)
                 } catch (t: Throwable) {
                     logCrash(this, t)
                 } finally {
@@ -233,7 +255,11 @@ class SenderService : Service() {
         )
         val pauseLabel = if (Bus.txPaused) "Resume" else "Pause"
         val pauseIcon = if (Bus.txPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
-        val srcTag = if (sourceMode == StreamSourceMode.LocalPlayer) "Bit-Perfect Player" else "System Audio"
+        val srcTag = when (sourceMode) {
+            StreamSourceMode.LocalPlayer -> "Bit-Perfect Player"
+            StreamSourceMode.UsbPcBridge -> "PC USB Bridge"
+            StreamSourceMode.SystemAudio -> "System Audio"
+        }
         val sub = Bus.txStatus.ifBlank { "Streaming $srcTag" }
         val builder = Notification.Builder(this, "dac")
             .setContentTitle("DACIt Sender · $srcTag")
@@ -322,6 +348,7 @@ class SenderService : Service() {
         hosts: List<String>,
         usb: String?,
         btAddress: String?,
+        bridgeAcc: UsbAccessory?,
         rate: Int
     ) {
         var attempt = 0
@@ -347,7 +374,7 @@ class SenderService : Service() {
                     updateNotification(force = true)
                 }
                 wasRateSwitch = false
-                streamOnce(mp, sourceMode, transport, hosts, usb, btAddress, rate)
+                streamOnce(mp, sourceMode, transport, hosts, usb, btAddress, bridgeAcc, rate)
                 break
             } catch (r: LocalPlayerEngine.RateSwitchRequiredException) {
                 logEvent(this, "Per-track rate switch -> ${r.targetRate} Hz / ${r.targetDepth}-bit")
@@ -453,7 +480,12 @@ class SenderService : Service() {
             else -> 2
         }
 
-        val ratesToTry = if (requestedRate == 96000) listOf(96000, 48000) else listOf(requestedRate)
+        val ratesToTry = buildList {
+            add(requestedRate)
+            if (requestedRate > 192000) add(192000)
+            if (requestedRate > 96000) add(96000)
+            if (requestedRate != 48000) add(48000)
+        }.distinct()
         var lastError: Throwable? = null
         for (r in ratesToTry) {
             val chunk = (r / 100) * 2 * bps
@@ -496,9 +528,11 @@ class SenderService : Service() {
         hosts: List<String>,
         usb: String?,
         btAddress: String?,
+        bridgeAccArg: UsbAccessory?,
         requestedRate: Int
     ) {
         val extSource = DacItEngine.externalPcmSource
+        val isUsbBridge = sourceMode == StreamSourceMode.UsbPcBridge && extSource == null
         val isLocalPlayer = sourceMode == StreamSourceMode.LocalPlayer && extSource == null
 
         var rate: Int
@@ -508,11 +542,74 @@ class SenderService : Service() {
         val wireEncoding: Int
         var encoder: AudioStreamEncoder? = null
 
+        var bridgePfd: ParcelFileDescriptor? = null
+        var bridgeDemux: FramedDemuxResult? = null
+        var bridgeInputDis: java.io.DataInputStream? = null
+        var bridgeSrcRate = 48000
+        var bridgeSrcCh = 2
+        var bridgeSrcEnc = ENC_PCM_16
+
         when {
+            isUsbBridge -> {
+                val um = getSystemService(UsbManager::class.java)
+                val acc = bridgeAccArg ?: um.accessoryList?.firstOrNull()
+                    ?: throw IOException("No Windows PC USB accessory attached")
+                val pfd = um.openAccessory(acc)
+                    ?: throw IOException("Permission denied opening PC USB accessory")
+                bridgePfd = pfd
+                val rawUsbIn = FileInputStream(pfd.fileDescriptor)
+                val rawUsbOut = FileOutputStream(pfd.fileDescriptor)
+                usbBridgeOut = rawUsbOut
+                Bus.usbPcBridgeConnected = true
+                Bus.usbPcBridgeStatus = "Connected to ${acc.model ?: "Windows PC"}"
+
+                val demux = openFramedOrLegacyStream(
+                    rawIn = rawUsbIn,
+                    onCommand = { /* PC->Sender command feedback */ },
+                    onExtFrame = { extType, extPayload ->
+                        when (extType) {
+                            EXT_META -> {
+                                ControlEnvelope.decodeMeta(extPayload)?.let { m ->
+                                    val snap = NowPlayingSnapshot(
+                                        title = m.title,
+                                        artist = m.artist,
+                                        album = m.album,
+                                        sourceLabel = m.sourceLabel.ifBlank { "Windows PC USB" },
+                                        durationMs = m.durationMs,
+                                        positionMs = m.positionMs,
+                                        isPlaying = m.isPlaying,
+                                        artHash = m.artHash
+                                    )
+                                    TelemetryStore.publishTxNowPlaying(snap)
+                                }
+                            }
+                        }
+                        fanout?.broadcastExtFrame(ControlEnvelope.buildFrame(extType, extPayload))
+                    }
+                )
+                bridgeDemux = demux
+                val dis = demux.audioStream
+                bridgeInputDis = dis
+                val pcMagic = dis.readInt()
+                if (pcMagic != MAGIC) throw IOException("Invalid PC USB stream header")
+                bridgeSrcRate = dis.readInt().coerceIn(8000, 768000)
+                bridgeSrcCh = dis.readInt().coerceIn(1, 2)
+                bridgeSrcEnc = dis.readInt()
+
+                requestedCodec = if (transport == Transport.BLUETOOTH) CodecMode.OPUS else CodecMode.PCM
+                rate = if (requestedCodec == CodecMode.OPUS && bridgeSrcRate !in listOf(16000, 24000, 48000)) 48000
+                else bridgeSrcRate
+                wireEncoding = if (requestedCodec == CodecMode.OPUS) {
+                    encoder = AudioStreamEncoder(CodecMode.OPUS, rate, 2, Bus.codecBitrate)
+                    encoder.encodingCode
+                } else {
+                    bridgeSrcEnc
+                }
+            }
             extSource != null -> {
                 requestedCodec = if (transport == Transport.BLUETOOTH) CodecMode.OPUS else CodecMode.PCM
                 rate = if (requestedCodec == CodecMode.OPUS && extSource.sampleRateHz !in listOf(16000, 24000, 48000)) 48000
-                else extSource.sampleRateHz.coerceIn(16000, 192000)
+                else extSource.sampleRateHz.coerceIn(16000, 768000)
                 wireEncoding = when {
                     requestedCodec == CodecMode.OPUS -> {
                         encoder = AudioStreamEncoder(CodecMode.OPUS, rate, 2, Bus.codecBitrate)
@@ -524,15 +621,11 @@ class SenderService : Service() {
                 }
             }
             isLocalPlayer -> {
-                val (localRate, localDepth, localCodec) = LocalPlayerEngine.desiredStreamFormat()
+                val (localRate, localWireEnc, localCodec) = LocalPlayerEngine.desiredWireFormat()
                 requestedCodec = localCodec
                 rate = if (requestedCodec == CodecMode.OPUS && localRate !in listOf(16000, 24000, 48000)) 48000 else localRate
                 wireEncoding = when (requestedCodec) {
-                    CodecMode.PCM -> when (localDepth) {
-                        32 -> ENC_PCM_FLOAT
-                        24 -> ENC_PCM_24
-                        else -> ENC_PCM_16
-                    }
+                    CodecMode.PCM -> localWireEnc
                     else -> {
                         encoder = AudioStreamEncoder(requestedCodec, rate, 2, Bus.codecBitrate)
                         encoder.encodingCode
@@ -549,10 +642,17 @@ class SenderService : Service() {
                 }
                 val wantFloat = requestedCodec == CodecMode.PCM && Bus.bitDepth == 32
                 val want24Bit = requestedCodec == CodecMode.PCM && Bus.bitDepth == 24
+                val matchedReqRate = if (Bus.senderAutoMatchRate && requestedCodec == CodecMode.PCM &&
+                    Bus.receiverSupportedRates.isNotEmpty()
+                ) {
+                    val maxRx = Bus.receiverMaxSampleRateHz.coerceIn(44100, 768000)
+                    val target = minOf(requestedRate, maxRx)
+                    Bus.receiverSupportedRates.firstOrNull { it >= target } ?: Bus.receiverSupportedRates.last()
+                } else requestedRate
                 val effectiveReqRate = when {
-                    requestedCodec == CodecMode.OPUS && requestedRate !in listOf(16000, 24000, 48000) -> 48000
-                    requestedCodec == CodecMode.AAC && requestedRate > 48000 -> 48000
-                    else -> requestedRate
+                    requestedCodec == CodecMode.OPUS && matchedReqRate !in listOf(16000, 24000, 48000) -> 48000
+                    requestedCodec == CodecMode.AAC && matchedReqRate > 48000 -> 48000
+                    else -> matchedReqRate
                 }
                 val triple = createCaptureRecord(
                     mp ?: throw IOException("Missing capture projection"),
@@ -601,7 +701,8 @@ class SenderService : Service() {
         fanout = fo
 
         try {
-            val useUdp = (transport == Transport.NETWORK || transport == Transport.HOTSPOT) && Bus.useUdpWireless
+            val useUdp = (transport == Transport.NETWORK || transport == Transport.HOTSPOT || transport == Transport.DIRECT) &&
+                Bus.useUdpWireless && wireEncoding != ENC_DOP_64
             when (transport) {
                 Transport.USB -> {
                     val rawOut = UsbLink.open(this, usb ?: throw IOException("no USB device name"))
@@ -624,7 +725,7 @@ class SenderService : Service() {
                     var lastErr: Throwable? = null
                     for (host in hosts) {
                         try {
-                            val net = if (transport == Transport.HOTSPOT) networkFor(this, host) else null
+                            val net = if (transport == Transport.HOTSPOT || transport == Transport.DIRECT) networkFor(this, host) else null
                             if (transport == Transport.HOTSPOT && net == null) {
                                 throw IOException("Not connected to hotspot Wi-Fi (no route to $host)")
                             }
@@ -660,20 +761,45 @@ class SenderService : Service() {
                 }
             }
 
+            if (Bus.senderAutoMatchRate || Bus.localPlayerAutoRate || isUsbBridge) {
+                val negBitDepth = when (wireEncoding) {
+                    ENC_PCM_FLOAT -> 32
+                    ENC_PCM_24, ENC_DOP_64 -> 24
+                    else -> 16
+                }
+                fo.broadcastExtFrame(
+                    ControlEnvelope.encodeRateNegotiate(
+                        RateNegotiatePayload(
+                            requestedRateHz = rate,
+                            requestedBitDepth = negBitDepth,
+                            preferDoP = wireEncoding == ENC_DOP_64,
+                            grantedRateHz = rate,
+                            reason = if (wireEncoding == ENC_DOP_64) "DSD64 DoP" else "Sender match"
+                        )
+                    )
+                )
+            }
+
             val codecName = when (wireEncoding) {
                 ENC_PCM_FLOAT -> "32-bit Float"
                 ENC_PCM_24 -> "24-bit PCM"
+                ENC_DOP_64 -> "DSD64 DoP"
                 ENC_FLAC -> "FLAC"
                 ENC_OPUS -> "Opus ${Bus.codecBitrate / 1000}k"
                 ENC_AAC -> "AAC ${Bus.codecBitrate / 1000}k"
                 else -> "16-bit PCM"
             }
             val protoTag = if (useUdp) "UDP" else transport.name
-            val modeSuffix = if (isLocalPlayer || extSource != null) " · Bit-Perfect Player" else ""
+            val modeSuffix = when {
+                isUsbBridge -> " · PC USB Bridge"
+                isLocalPlayer || extSource != null -> " · Bit-Perfect Player"
+                else -> ""
+            }
             baseTxStatus = when (transport) {
                 Transport.USB -> "Streaming ($codecName$modeSuffix) over USB"
                 Transport.BLUETOOTH -> "Streaming ($codecName$modeSuffix) over Bluetooth"
                 Transport.HOTSPOT -> "Streaming ($codecName$modeSuffix) over hotspot (${if (useUdp) "UDP" else "TCP"})"
+                Transport.DIRECT -> "Streaming ($codecName$modeSuffix) over Wi-Fi Direct (${if (useUdp) "UDP" else "TCP"})"
                 else -> if (fo.sinkCount() > 1) "Streaming ($codecName · $protoTag$modeSuffix) to ${fo.sinkCount()} Receivers"
                 else "Streaming ($codecName · $protoTag$modeSuffix) to ${hosts.firstOrNull().orEmpty()}"
             }
@@ -682,10 +808,26 @@ class SenderService : Service() {
                 Transport.USB -> "USB Cable"
                 Transport.BLUETOOTH -> Bus.btTargetName.ifBlank { btAddress.orEmpty() }
                 Transport.HOTSPOT -> Bus.hotspotHost
+                Transport.DIRECT -> Bus.p2pGroupIp.ifBlank { hosts.firstOrNull().orEmpty() }
                 else -> if (fo.sinkCount() > 1) "${fo.sinkCount()} Receivers" else hosts.firstOrNull().orEmpty()
             }
 
-            if (isLocalPlayer) {
+            if (isUsbBridge && bridgeInputDis != null) {
+                Bus.txStatus = baseTxStatus
+                updateNotification(force = true)
+                pumpUsbPcBridge(
+                    dis = bridgeInputDis,
+                    srcRate = bridgeSrcRate,
+                    srcCh = bridgeSrcCh,
+                    srcEnc = bridgeSrcEnc,
+                    outRate = rate,
+                    outWireEnc = wireEncoding,
+                    encoder = encoder,
+                    fo = fo,
+                    codecName = codecName,
+                    protoTag = protoTag
+                )
+            } else if (isLocalPlayer) {
                 Bus.txStatus = baseTxStatus
                 updateNotification(force = true)
                 LocalPlayerEngine.pumpQueueAudio(
@@ -758,12 +900,118 @@ class SenderService : Service() {
         } finally {
             Bus.txConnectedTransport = null
             Bus.txConnectedDetail = ""
+            Bus.usbPcBridgeConnected = false
+            usbBridgeOut = null
+            try { bridgeDemux?.close() } catch (_: Throwable) {}
+            try { bridgePfd?.close() } catch (_: Throwable) {}
             encoder?.close()
             fo.closeAll(sendShutdown = false)
             fanout = null
             TelemetryStore.resetTx()
             try { rec?.stop() } catch (_: Exception) {}
             try { rec?.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun pumpUsbPcBridge(
+        dis: java.io.DataInputStream,
+        srcRate: Int,
+        srcCh: Int,
+        srcEnc: Int,
+        outRate: Int,
+        outWireEnc: Int,
+        encoder: AudioStreamEncoder?,
+        fo: SenderFanout,
+        codecName: String,
+        protoTag: String
+    ) {
+        val bps = when (srcEnc) {
+            ENC_PCM_FLOAT -> 4
+            ENC_PCM_24, ENC_DOP_64 -> 3
+            else -> 2
+        }
+        val frameBytes = bps * srcCh
+        val chunkBytes = maxOf(64, (srcRate / 100) * frameBytes)
+        val buf = ByteArray(chunkBytes)
+        var lastKbpsMs = System.currentTimeMillis()
+        var bytesSince = 0L
+        var lastWaveNs = 0L
+        var ptsUs = 0L
+
+        val bridgeReason = if (encoder == null) {
+            "Windows PC USB Bridge (${formatRateKHz(outRate)})"
+        } else {
+            "Windows PC USB -> ${codecName} (${formatRateKHz(outRate)})"
+        }
+        fo.broadcastSignalPath(
+            SignalPathPayload(
+                bitPerfectTx = encoder == null,
+                sourceKind = "UsbPcBridge",
+                rateHz = outRate,
+                bitDepth = if (outWireEnc == ENC_PCM_FLOAT) 32 else if (outWireEnc == ENC_PCM_24 || outWireEnc == ENC_DOP_64) 24 else 16,
+                reason = bridgeReason
+            )
+        )
+        TelemetryStore.updateTx(
+            bitPerfectTier = if (encoder == null) BitPerfectTier.BIT_PERFECT_HAL else BitPerfectTier.NON_BIT_PERFECT,
+            bitPerfectReason = bridgeReason
+        )
+
+        while (running && !destroying && fo.sinkCount() > 0) {
+            var got = 0
+            while (got < chunkBytes) {
+                val n = dis.read(buf, got, chunkBytes - got)
+                if (n < 0) return
+                got += n
+            }
+            if (Bus.txPaused) continue
+
+            if (encoder != null) {
+                val floats = when (srcEnc) {
+                    ENC_PCM_FLOAT -> AudioSamples.pcmFloatBytesToFloatStereo(buf, got, srcCh)
+                    ENC_PCM_24 -> AudioSamples.pcm24ToFloatStereo(buf, got, srcCh)
+                    else -> AudioSamples.pcm16ToFloatStereo(buf, got, srcCh)
+                }
+                val resampled = AudioSamples.resampleStereo(floats, srcRate, outRate)
+                val pcm16 = ByteArray(resampled.size * 2)
+                var bi = 0
+                for (s in resampled) {
+                    val v = (s.coerceIn(-1f, 0.999999f) * 32767f).toInt().toShort()
+                    pcm16[bi++] = (v.toInt() and 0xFF).toByte()
+                    pcm16[bi++] = ((v.toInt() ushr 8) and 0xFF).toByte()
+                }
+                encoder.encodePcm16(pcm16, pcm16.size, ptsUs) { pkt ->
+                    fo.broadcastAudio(pkt, pkt.size)
+                    bytesSince += pkt.size
+                }
+                ptsUs += ((resampled.size / 2) * 1_000_000L) / outRate
+            } else {
+                fo.broadcastAudio(buf, got)
+                bytesSince += got
+            }
+
+            val nowNs = System.nanoTime()
+            if (nowNs - lastWaveNs >= 45_000_000L) {
+                lastWaveNs = nowNs
+                val peak = when (srcEnc) {
+                    ENC_PCM_FLOAT -> AudioSamples.peakPcmFloatBytes(buf, got)
+                    ENC_PCM_24 -> AudioSamples.peakPcm24(buf, got)
+                    else -> AudioSamples.peakPcm16(buf, got)
+                }
+                val wave = when (srcEnc) {
+                    ENC_PCM_FLOAT -> AudioSamples.waveformPcmFloatBytes(buf, got)
+                    ENC_PCM_24 -> AudioSamples.waveformPcm24(buf, got)
+                    else -> AudioSamples.waveformPcm16(buf, got)
+                }
+                TelemetryStore.updateTx(level = peak, info = "PC USB -> $codecName · $protoTag", waveform = wave)
+            }
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastKbpsMs >= 500L) {
+                val elapsed = (nowMs - lastKbpsMs).coerceAtLeast(1L)
+                TelemetryStore.updateTx(kbps = ((bytesSince * 8L) / elapsed).toInt())
+                bytesSince = 0L
+                lastKbpsMs = nowMs
+            }
         }
     }
 
@@ -1010,21 +1258,58 @@ class SenderService : Service() {
     }
 
     private fun handleExtFrame(type: Int, payload: ByteArray) {
-        if (type == EXT_SEEK_POS) {
-            val posMs = ControlEnvelope.decodeSeekPos(payload) ?: return
-            val ext = DacItEngine.externalPcmSource
-            when {
-                activeSourceMode == StreamSourceMode.LocalPlayer && ext == null -> {
-                    LocalPlayerEngine.seekToMs(posMs)
-                    updateTxStatus("Seek ${posMs / 1000}s")
+        when (type) {
+            EXT_SEEK_POS -> {
+                val posMs = ControlEnvelope.decodeSeekPos(payload) ?: return
+                val ext = DacItEngine.externalPcmSource
+                when {
+                    activeSourceMode == StreamSourceMode.UsbPcBridge -> {
+                        runCatching {
+                            usbBridgeOut?.write(ControlEnvelope.buildFrame(EXT_SEEK_POS, payload))
+                            usbBridgeOut?.flush()
+                        }
+                        updateTxStatus("Forwarded seek ${posMs / 1000}s to PC")
+                    }
+                    activeSourceMode == StreamSourceMode.LocalPlayer && ext == null -> {
+                        LocalPlayerEngine.seekToMs(posMs)
+                        updateTxStatus("Seek ${posMs / 1000}s")
+                    }
+                    ext != null -> {
+                        ext.seekToMs(posMs)
+                        updateTxStatus("Seek ${posMs / 1000}s")
+                    }
+                    else -> {
+                        val res = runCatching { MediaControlListener.seekToPositionMs(this, posMs) }.getOrDefault("error")
+                        updateTxStatus("Seek ${posMs / 1000}s ($res)")
+                    }
                 }
-                ext != null -> {
-                    ext.seekToMs(posMs)
-                    updateTxStatus("Seek ${posMs / 1000}s")
+            }
+            EXT_CAPABILITIES -> {
+                val cap = ControlEnvelope.decodeCapabilities(payload) ?: return
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    Bus.receiverMaxSampleRateHz = cap.maxRateHz
+                    Bus.receiverSupportedRates.clear()
+                    Bus.receiverSupportedRates.addAll(cap.supportedRates)
+                    val host = Bus.target.ifBlank { Bus.txConnectedDetail }
+                    if (host.isNotBlank()) {
+                        Bus.foundPeerInfo[host] = PeerCapabilityInfo(
+                            name = Bus.savedReceivers.firstOrNull { it.host == host }?.name ?: host,
+                            host = host,
+                            os = cap.os,
+                            maxSampleRateHz = cap.maxRateHz,
+                            supportedRates = cap.supportedRates,
+                            supportsBitPerfect = cap.supportsBitPerfect,
+                            supportsUac = cap.supportsUacControl,
+                            supportsDop = cap.supportsDop,
+                            viaMdns = Bus.foundPeerInfo[host]?.viaMdns == true
+                        )
+                    }
                 }
-                else -> {
-                    val res = runCatching { MediaControlListener.seekToPositionMs(this, posMs) }.getOrDefault("error")
-                    updateTxStatus("Seek ${posMs / 1000}s ($res)")
+            }
+            EXT_RATE_NEGOTIATE -> {
+                val neg = ControlEnvelope.decodeRateNegotiate(payload) ?: return
+                if (neg.grantedRateHz != neg.requestedRateHz && neg.reason.isNotBlank()) {
+                    updateTxStatus(neg.reason)
                 }
             }
         }
@@ -1032,6 +1317,14 @@ class SenderService : Service() {
 
     private fun handleCommand(cmd: Int) {
         try {
+            if (activeSourceMode == StreamSourceMode.UsbPcBridge) {
+                runCatching {
+                    usbBridgeOut?.write(cmd and 0xFF)
+                    usbBridgeOut?.flush()
+                }
+                updateTxStatus("Forwarded command to PC")
+                return
+            }
             if (activeSourceMode == StreamSourceMode.LocalPlayer && DacItEngine.externalPcmSource == null) {
                 when {
                     cmd == CMD_PLAY -> {
@@ -1177,7 +1470,9 @@ class SenderService : Service() {
         fanout?.closeAll(sendShutdown = true)
         fanout = null
         try { unregisterReceiver(sessionReceiver) } catch (_: Exception) {}
-        muteController.stop()
+        muteController.stop(cleanStop = cleanStopRequested)
+        usbBridgeOut = null
+        Bus.usbPcBridgeConnected = false
         powerLocks.release()
         projection = null
         try { super.onDestroy() } catch (_: Throwable) {}
@@ -1185,7 +1480,7 @@ class SenderService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         try { Bus.senderCommandSink = null; Bus.senderExtSink = null } catch (_: Throwable) {}
-        try { muteController.stop() } catch (_: Throwable) {}
+        try { muteController.stop(cleanStop = false) } catch (_: Throwable) {}
         try { super.onTaskRemoved(rootIntent) } catch (_: Throwable) {}
     }
 }

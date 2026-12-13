@@ -13,11 +13,14 @@ class SenderMuteController(private val ctx: Context) {
     @Volatile private var poller: Thread? = null
     @Volatile private var lastMuteEnabled = false
     @Volatile private var lastMuteMode = MuteMode.SessionAndMinVol
+    @Volatile private var preMuteVolume: Int = -1
 
     fun start(isRunning: () -> Boolean) {
         synchronized(stateLock) {
             lastMuteEnabled = Bus.mute
             lastMuteMode = Bus.muteMode
+            val am = runCatching { ctx.getSystemService(AudioManager::class.java) }.getOrNull()
+            preMuteVolume = runCatching { am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1 }.getOrDefault(-1)
             if (Bus.mute) {
                 applyCurrentMuteMode()
                 try { MediaControlListener.muteCurrentSession(ctx, this) } catch (_: Throwable) {}
@@ -110,13 +113,22 @@ class SenderMuteController(private val ctx: Context) {
         }
     }
 
-    fun stop() {
+    fun stop(cleanStop: Boolean = false) {
         synchronized(stateLock) {
             try { poller?.interrupt() } catch (_: Throwable) {}
             poller = null
             releaseEffect()
             knownSessions.clear()
-            // Keep system STREAM_MUSIC safely at current muted floor to prevent speaker blasts on drop/stop
+            // Restore only if user explicitly enabled clean-stop restore AND stop was deliberate.
+            if (cleanStop && Bus.txRestoreVolumeOnStop && Bus.mute && preMuteVolume >= 0) {
+                runCatching {
+                    val am = ctx.getSystemService(AudioManager::class.java)
+                    if (!am.isVolumeFixed) {
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, preMuteVolume, 0)
+                    }
+                }
+            }
+            preMuteVolume = -1
         }
     }
 }

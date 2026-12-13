@@ -181,6 +181,11 @@ class ReceiverService : Service() {
                 val hasExternal = addedDevices.any { VolumeSafetyManager.isExternalPluggable(it) }
                 runCatching { AudioHalHelper.inspectOutputHal(this@ReceiverService) }
                 VolumeSafetyManager.refreshHardwareCapabilities(this@ReceiverService)
+                if (running) {
+                    val caps = AudioHalHelper.buildReceiverCapabilities(this@ReceiverService)
+                    NsdDiscoveryHelper.registerReceiver(this@ReceiverService, caps)
+                    enqueueBytes(ControlEnvelope.encodeCapabilities(caps))
+                }
                 if (hasExternal) {
                     val target = AudioHalHelper.resolveTargetOutputDevice(this@ReceiverService)
                         ?: addedDevices.firstOrNull { VolumeSafetyManager.isExternalPluggable(it) }
@@ -454,6 +459,7 @@ class ReceiverService : Service() {
             thread(name = "rx-disco") { try { discoveryLoop() } catch (t: Throwable) { logCrash(this@ReceiverService, t) } }
             thread(name = "rx-accept") { try { loop() } catch (t: Throwable) { logCrash(this@ReceiverService, t) } }
             thread(name = "rx-cmd") { try { cmdLoop() } catch (t: Throwable) { logCrash(this@ReceiverService, t) } }
+            runCatching { NsdDiscoveryHelper.registerReceiver(this, AudioHalHelper.buildReceiverCapabilities(this)) }
             val udpRx = UdpAudioReceiver(
                 ctx = this,
                 isRunning = { running },
@@ -527,6 +533,7 @@ class ReceiverService : Service() {
 
     private fun closeNetworkAndBtListeners() {
         running = false
+        NsdDiscoveryHelper.unregisterReceiver()
         BluetoothSppHelper.stopServer()
         udpReceiver?.close()
         udpReceiver = null
@@ -648,11 +655,14 @@ class ReceiverService : Service() {
     private fun discoveryLoop() {
         try {
             val s = DatagramSocket(DISCO_PORT); disco = s
-            val buf = ByteArray(64)
+            val buf = ByteArray(128)
             while (running) {
                 val p = DatagramPacket(buf, buf.size); s.receive(p)
                 if (String(p.data, 0, p.length) == "DAPDAC?") {
-                    val r = "DAPDAC!${Build.MODEL}".toByteArray()
+                    val caps = AudioHalHelper.buildReceiverCapabilities(this)
+                    val capFrame = ControlEnvelope.encodeCapabilities(caps)
+                    val capJson = String(capFrame, 6, capFrame.size - 6, Charsets.UTF_8)
+                    val r = "DAPDAC!${Build.MODEL}|$capJson".toByteArray(Charsets.UTF_8)
                     s.send(DatagramPacket(r, r.size, p.address, p.port))
                 }
             }
@@ -677,6 +687,13 @@ class ReceiverService : Service() {
                     try {
                         val cin = s.getInputStream()
                         val cout = s.getOutputStream()
+                        runCatching {
+                            val caps = AudioHalHelper.buildReceiverCapabilities(this@ReceiverService)
+                            synchronized(cout) {
+                                cout.write(ControlEnvelope.encodeCapabilities(caps))
+                                cout.flush()
+                            }
+                        }
                         var stopHit = false
                         val parser = ControlStreamParser(
                             onSingleByte = { c ->
@@ -740,6 +757,32 @@ class ReceiverService : Service() {
             }
             EXT_SIGNAL_PATH -> {
                 ControlEnvelope.decodeSignalPath(payload)?.let { TelemetryStore.publishRxSignalPath(it) }
+            }
+            EXT_RATE_NEGOTIATE -> {
+                val req = ControlEnvelope.decodeRateNegotiate(payload) ?: return
+                val caps = AudioHalHelper.buildReceiverCapabilities(this)
+                val targetDev = AudioHalHelper.resolveTargetOutputDevice(this)
+                val granted = AudioHalHelper.pickBestMixerSampleRate(req.requestedRateHz, targetDev, this)
+                    .coerceAtMost(caps.maxRateHz)
+                val reply = ControlEnvelope.encodeRateNegotiate(
+                    req.copy(
+                        grantedRateHz = granted,
+                        reason = if (granted == req.requestedRateHz) "Matched" else "Clamped to ${formatRateKHz(granted)}"
+                    )
+                )
+                val out = replyOut ?: commandOutputs.firstOrNull()
+                if (out != null) {
+                    runCatching {
+                        synchronized(out) {
+                            out.write(reply)
+                            out.flush()
+                        }
+                    }
+                }
+            }
+            EXT_CLOCK_SYNC -> {
+                val sync = ControlEnvelope.decodeClockSync(payload) ?: return
+                Bus.rxDriftPpm = sync.targetDriftPpm
             }
         }
     }

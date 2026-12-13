@@ -1,23 +1,25 @@
 ![Fully AI-generated](https://img.shields.io/badge/Fully%20AI--generated-Claude%20Sonnet%205.5%20%2B%20DeepSeek%204.1%20Flash%20%2B%20Google%20Gemini%20Hydrogen%204-blueviolet)
 
-# DACIt (Version 5)
+# DACIt (Version 6)
 
-Turn an Android phone, tablet, or dedicated audio player into a USB and wireless DAC replacement for another Android device — or stream local lossless files bit-perfectly without screen-capture permissions.
+Turn an Android phone, tablet, dedicated audio player, or Windows PC into a USB and wireless DAC replacement — or play local lossless libraries (including DSD64) bit-perfectly to a Receiver or locally on your device.
 
-- The **receiving device** runs the *Receiver*. Its DAC/AMP (or attached USB DAC dongle) plays the audio with optional 32-band GEQ / Squig.link PEQ, Bauer crossfeed, and volume-spike protection.
-- The **source device** runs the *Sender* (System Audio capture) or the built-in **Local Player** (direct `MediaExtractor`/`MediaCodec` gapless PCM pipeline with per-track sample-rate switching and ReplayGain).
+- The **receiving device** runs the *Receiver*. Its DAC/AMP (or attached USB DAC dongle via Android audio routing or custom userspace UAC1/UAC2 driver) plays audio up to the DAC's hardware limit (192 kHz / 384 kHz / 768 kHz) with optional 32-band GEQ / Squig.link PEQ, Bauer crossfeed, and volume-spike protection.
+- The **source device** runs the *Sender* (System Audio capture or USB PC Bridge) or the built-in **Local Player** (direct `MediaExtractor`/`MediaCodec` + `.dsf`/`.dff` DoP64 / decimator pipeline with per-track sample-rate matching, Album/Track/Smart ReplayGain, and indexed SAF Library Browser).
+- **Windows Companion (`DACIt.Desktop`)**: Supports all 5 PC-to-Android and Android-to-PC audio topologies including WASAPI Loopback, Shared/Exclusive Render, USB AOA / USB Tethering, Bluetooth SPP, and an **OBS Studio / Virtual Cable USB Mixer** preset.
 
-Works over USB cable, shared Wi-Fi network, USB tethering, Wi-Fi Direct, Bluetooth SPP, or a receiver-hosted hotspot. Release v5.0 is the final release build prior to user bug reports and suggestions.
+Works over USB cable, shared Wi-Fi network, USB tethering, Wi-Fi Direct, Bluetooth SPP, mDNS (`_dacit._tcp.`), or a receiver-hosted hotspot.
 
 ## Transports
 
 | Transport | Cable? | Router? | Notes |
 |---|---|---|---|
 | **USB cable** | Yes (data cable) | No | Lowest latency. Android Open Accessory (AOA). Source device must act as USB host (OTG). |
-| **Network** | No | Yes (same Wi-Fi or USB tethering) | Plain TCP or UDP. Discovery via UDP broadcast + gateway unicast. |
-| **Wi-Fi Direct** | No | No | Peer-to-peer Wi-Fi. Android 15+ requires the `WifiNetworkSpecifier` bind included in this app. |
+| **Network** | No | Yes (same Wi-Fi or USB tethering) | Plain TCP or UDP. Discovery via mDNS (`_dacit._tcp.`) + UDP broadcast + gateway unicast. |
+| **Wi-Fi Direct** | No | No | Peer-to-peer Wi-Fi (`DIRECT` dedicated mode). Android 15+ requires the `WifiNetworkSpecifier` bind included in this app. |
 | **Hotspot** | No | No | Receiver hosts a local-only hotspot. Sender joins it and enters the Receiver's IP. A Wi-Fi QR code is shown for easy joining. |
-| **Bluetooth SPP** | No | No | Streams compressed Opus/AAC over Bluetooth Classic RFCOMM. |
+| **Bluetooth SPP** | No | No | Streams compressed Opus/AAC (or PCM on PC bridge) over Bluetooth Classic RFCOMM. |
+| **Windows Companion** | Optional | Optional | `.NET 8` desktop host/receiver for WASAPI Loopback, USB AOA/Tether, BT SPP, and OBS Studio / Virtual Cable routing. |
 
 ## Setup
 
@@ -46,8 +48,17 @@ Works over USB cable, shared Wi-Fi network, USB tethering, Wi-Fi Direct, Bluetoo
 
 ### Wi-Fi Direct
 
-1. Receiver: **Start receiver**.
-2. Source device: **Network** chip → enter Direct IP or select discovered Receiver → **Start streaming**.
+1. Receiver: toggle **Listen (Wi-Fi Direct P2P)** or **Start receiver**.
+2. Source device: **Direct** chip → **Connect Wi-Fi Direct P2P** or pick discovered peer → **Start streaming**.
+
+### Windows Support (`DACIt.Desktop`)
+
+Run `DACIt.Desktop` on Windows 10/11 (`.NET 8`) for five routing topologies:
+1. **PC -> Android Receiver** over Network (TCP/UDP) or Bluetooth SPP (auto-matches Receiver's max DAC sample rate).
+2. **PC -> Android Receiver USB** via WinUSB AOA or Android USB Tethering (RNDIS).
+3. **PC -> Android Sender USB Bridge -> Wireless/BT Receiver**: Enable **PC USB Bridge** source mode in the Android Sender tab.
+4. **Android Sender -> PC Receiver** over Network (TCP/UDP) or Bluetooth SPP to WASAPI Shared or Exclusive output.
+5. **Android Sender -> PC USB (OBS Studio / Mixer)**: Enable USB Tethering + click **OBS / USB Tether Mixer Preset** on PC to route straight into VB-Cable / OBS Studio. See [`windows/README.md`](windows/README.md).
 
 ## Media controls
 
@@ -77,7 +88,7 @@ On first launch, DACIt shows a notification access dialog. Because the app was s
 
 ## Build
 
-CI builds a debug APK on every push and uploads `DACItV5.apk.zip` as an artifact. To build locally, run `gradle assembleDebug` from the project root. The APK lands at `app/build/outputs/apk/debug/app-debug.apk`.
+CI runs automated JUnit 4 + Robolectric unit tests, builds the Android APK (`DACItV6.apk.zip`), and publishes the Windows companion (`DACItV6-Windows-x64`) via GitHub Actions. To build locally, run `./gradlew :app:testDebugUnitTest :app:assembleDebug` from the project root.
 
 ## Roadmap
 
@@ -98,6 +109,11 @@ CI builds a debug APK on every push and uploads `DACItV5.apk.zip` as an artifact
 - [x] Receiver 32-Band GEQ, Squig.link PEQ, Crossfeed, A/B bypass & L/R channel check
 - [x] Volume protection (spike lock/cap, software trim, togglable plug-in HW/SW default volume)
 - [x] Sleep timer, idle auto-stop, and JSON settings/EQ export & import
+- [x] V6: High-rate >96 kHz streaming up to Receiver DAC max (768 kHz) + Sender sample-rate matching
+- [x] V6: Custom Userspace USB UAC1/UAC2 driver + mDNS (`_dacit._tcp.`) discovery
+- [x] V6: DSD64 DoP / Decimator pipeline (<192 kHz fallback), Album/Track/Smart ReplayGain, Library Browser & M3U/CUE import
+- [x] V6: Home screen widget, Quick Settings tile, dedicated `DIRECT` Wi-Fi P2P transport, and opt-in stop volume restore
+- [x] V6: Windows Companion (`DACIt.Desktop`) supporting all 5 topologies + OBS USB Mixer mode + automated unit test suite
 
 This app is fully AI-generated. Claude Sonnet 5.5 wholly created the 0.1 and 0.2 versions. DeepSeek 4.1 Flash modified, built, and updated on top of version 0.2 for versions 0.3 and 0.4. Google Gemini Hydrogen 4 built Version 5 (final release build before bug reports and suggestions). I do not take credit for programming or writing any code. I am not a programmer, coding student, or anything similar.
 Forks are very much welcome! Suggestions, complaints, and feedback will not be taken too seriously or urgently, sorry.

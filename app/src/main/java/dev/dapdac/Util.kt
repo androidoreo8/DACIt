@@ -35,6 +35,7 @@ const val ENC_PCM_FLOAT = 3
 const val ENC_OPUS = 4
 const val ENC_AAC = 5
 const val ENC_FLAC = 6
+const val ENC_DOP_64 = 7
 
 const val CMD_PLAY = 0x01
 const val CMD_PAUSE = 0x02
@@ -75,9 +76,12 @@ enum class MuteMode { SessionAndMinVol, SessionOnly, StrictZeroSessionOnly, Stri
 enum class BufferMode { Auto, UltraLow, Custom }
 enum class SeekProtocol { Auto, SeekTo, TransportFF, MediaKey }
 enum class EqMode { GEQ_32, PEQ }
-enum class StreamSourceMode { SystemAudio, LocalPlayer }
+enum class StreamSourceMode { SystemAudio, LocalPlayer, UsbPcBridge }
 enum class RepeatMode { Off, All, One }
 enum class VolumeControlMode { AUTO, HARDWARE, SOFTWARE }
+enum class ReplayGainMode { Off, Track, Album, Smart }
+enum class LocalOutputTarget { Receiver, ThisDevice }
+enum class UsbEngineMode { Auto, AndroidHal, UacControl }
 
 fun perceptualVolumeGain(pct: Int): Float {
     val clamped = pct.coerceIn(0, 100)
@@ -148,6 +152,19 @@ data class RxSourceUi(
     val gain: Float = 1f,
     val muted: Boolean = false,
     val level: Float = 0f
+)
+
+data class PeerCapabilityInfo(
+    val name: String,
+    val host: String,
+    val os: String = "Android",
+    val maxSampleRateHz: Int = 192000,
+    val supportedRates: List<Int> = listOf(44100, 48000, 88200, 96000, 176400, 192000),
+    val supportsBitPerfect: Boolean = false,
+    val supportsUac: Boolean = false,
+    val supportsDop: Boolean = false,
+    val transportHint: String = "TCP",
+    val viaMdns: Boolean = false
 )
 
 object Bus {
@@ -257,9 +274,42 @@ object Bus {
 
     var localPlayerAutoRate by mutableStateOf(true)
     var localPlayerFixedFallback by mutableStateOf(true)
-    var localPlayerReplayGain by mutableStateOf(false)
+    var localPlayerReplayGainMode by mutableStateOf(ReplayGainMode.Off)
+    var localPlayerReplayGain: Boolean
+        get() = localPlayerReplayGainMode != ReplayGainMode.Off
+        set(value) {
+            localPlayerReplayGainMode = if (value) {
+                if (localPlayerReplayGainMode == ReplayGainMode.Off) ReplayGainMode.Track else localPlayerReplayGainMode
+            } else {
+                ReplayGainMode.Off
+            }
+        }
     var localPlayerReplayGainPreampDb by mutableFloatStateOf(0f)
     var localPlayerTrackGainDb by mutableStateOf<Float?>(null)
+    var localPlayerAlbumGainDb by mutableStateOf<Float?>(null)
+    var localPlayerSourceIsDsd by mutableStateOf(false)
+    var localPlayerDsdMode by mutableStateOf("")
+    var localOutputTarget by mutableStateOf(LocalOutputTarget.Receiver)
+
+    var receiverMaxSampleRateHz by mutableIntStateOf(192000)
+    val receiverSupportedRates = mutableStateListOf<Int>().apply {
+        addAll(listOf(44100, 48000, 88200, 96000, 176400, 192000))
+    }
+    var senderAutoMatchRate by mutableStateOf(false)
+    var rxUacEngineMode by mutableStateOf(UsbEngineMode.Auto)
+    var rxUacStatus by mutableStateOf("")
+    var rxUacDeviceSummary by mutableStateOf("")
+    var rxUacHwVolumeSupported by mutableStateOf(false)
+    var txRestoreVolumeOnStop by mutableStateOf(false)
+    var mdnsEnabled by mutableStateOf(true)
+    val foundPeerInfo = mutableStateMapOf<String, PeerCapabilityInfo>()
+    var p2pGroupIp by mutableStateOf("")
+    var p2pInterfaceName by mutableStateOf("")
+    var p2pStatus by mutableStateOf("Idle")
+    val libraryFolderUris = mutableStateListOf<String>()
+    var libraryTrackCount by mutableIntStateOf(0)
+    var usbPcBridgeConnected by mutableStateOf(false)
+    var usbPcBridgeStatus by mutableStateOf("")
 
     var autoReconnectStartup by mutableStateOf(false)
     var streamSourceMode by mutableStateOf(StreamSourceMode.SystemAudio)
@@ -414,6 +464,13 @@ object Prefs {
     private const val KEY_RX_PLUG_DEF_PCT = "rx_plug_def_vol_pct"
     private const val KEY_RX_PLUG_VOL_MODE = "rx_plug_vol_mode"
     private const val KEY_RX_SW_VOL_PCT = "rx_sw_vol_pct"
+    private const val KEY_SENDER_AUTO_MATCH = "sender_auto_match_rate"
+    private const val KEY_RX_UAC_ENGINE = "rx_uac_engine_mode"
+    private const val KEY_TX_RESTORE_VOL = "tx_restore_vol_on_stop"
+    private const val KEY_LOCAL_OUT_TARGET = "local_output_target"
+    private const val KEY_LP_RG_MODE = "lp_replay_gain_mode"
+    private const val KEY_MDNS_ENABLED = "mdns_enabled"
+    private const val KEY_LIB_FOLDERS = "library_folder_uris"
 
     @Volatile private var loaded = false
     private val saveHandler = Handler(Looper.getMainLooper())
@@ -456,7 +513,7 @@ object Prefs {
         Bus.rxBalance = p.getFloat(KEY_RX_BALANCE, 0f).coerceIn(-1f, 1f)
         Bus.rxMono = p.getBoolean(KEY_RX_MONO, false)
         val loadedTransport = runCatching { Transport.valueOf(p.getString(KEY_TRANSPORT, "USB")!!) }.getOrDefault(Transport.USB)
-        Bus.transport = if (loadedTransport == Transport.DIRECT) Transport.NETWORK else loadedTransport
+        Bus.transport = loadedTransport
         Bus.hotspotHost = p.getString(KEY_HOTSPOT_HOST, "") ?: ""
         Bus.target = p.getString(KEY_TARGET, "") ?: ""
         Bus.usbSel = p.getString(KEY_USB_SEL, "") ?: ""
@@ -521,7 +578,10 @@ object Prefs {
         Bus.rxIdleStopMinutes = p.getInt(KEY_RX_IDLE_STOP, 0).coerceIn(0, 120)
         Bus.localPlayerAutoRate = p.getBoolean(KEY_LP_AUTO_RATE, true)
         Bus.localPlayerFixedFallback = p.getBoolean(KEY_LP_FIXED_FALLBACK, true)
-        Bus.localPlayerReplayGain = p.getBoolean(KEY_LP_REPLAY_GAIN, false)
+        val legacyRg = p.getBoolean(KEY_LP_REPLAY_GAIN, false)
+        Bus.localPlayerReplayGainMode = runCatching {
+            ReplayGainMode.valueOf(p.getString(KEY_LP_RG_MODE, if (legacyRg) "Track" else "Off")!!)
+        }.getOrDefault(if (legacyRg) ReplayGainMode.Track else ReplayGainMode.Off)
         Bus.localPlayerReplayGainPreampDb = p.getFloat(KEY_LP_RG_PREAMP, 0f).coerceIn(-12f, 12f)
         Bus.rxVolumeLockEnabled = p.getBoolean(KEY_RX_VOL_LOCK, true)
         Bus.rxVolumeCapPct = p.getInt(KEY_RX_VOL_CAP, 65).coerceIn(10, 100)
@@ -531,6 +591,19 @@ object Prefs {
             VolumeControlMode.valueOf(p.getString(KEY_RX_PLUG_VOL_MODE, "AUTO")!!)
         }.getOrDefault(VolumeControlMode.AUTO)
         Bus.rxSoftwareVolumePct = p.getInt(KEY_RX_SW_VOL_PCT, 100).coerceIn(0, 100)
+        Bus.senderAutoMatchRate = p.getBoolean(KEY_SENDER_AUTO_MATCH, false)
+        Bus.rxUacEngineMode = runCatching {
+            UsbEngineMode.valueOf(p.getString(KEY_RX_UAC_ENGINE, "Auto")!!)
+        }.getOrDefault(UsbEngineMode.Auto)
+        Bus.txRestoreVolumeOnStop = p.getBoolean(KEY_TX_RESTORE_VOL, false)
+        Bus.localOutputTarget = runCatching {
+            LocalOutputTarget.valueOf(p.getString(KEY_LOCAL_OUT_TARGET, "Receiver")!!)
+        }.getOrDefault(LocalOutputTarget.Receiver)
+        Bus.mdnsEnabled = p.getBoolean(KEY_MDNS_ENABLED, true)
+        Bus.libraryFolderUris.clear()
+        (p.getString(KEY_LIB_FOLDERS, "") ?: "").split("\n").map { it.trim() }.filter { it.isNotBlank() }.forEach {
+            if (!Bus.libraryFolderUris.contains(it)) Bus.libraryFolderUris.add(it)
+        }
     }
 
     fun save(ctx: Context) {
@@ -592,6 +665,7 @@ object Prefs {
         p.putBoolean(KEY_LP_AUTO_RATE, Bus.localPlayerAutoRate)
         p.putBoolean(KEY_LP_FIXED_FALLBACK, Bus.localPlayerFixedFallback)
         p.putBoolean(KEY_LP_REPLAY_GAIN, Bus.localPlayerReplayGain)
+        p.putString(KEY_LP_RG_MODE, Bus.localPlayerReplayGainMode.name)
         p.putFloat(KEY_LP_RG_PREAMP, Bus.localPlayerReplayGainPreampDb)
         p.putBoolean(KEY_RX_VOL_LOCK, Bus.rxVolumeLockEnabled)
         p.putInt(KEY_RX_VOL_CAP, Bus.rxVolumeCapPct)
@@ -599,6 +673,12 @@ object Prefs {
         p.putInt(KEY_RX_PLUG_DEF_PCT, Bus.rxPlugDefaultVolPct)
         p.putString(KEY_RX_PLUG_VOL_MODE, Bus.rxPlugVolMode.name)
         p.putInt(KEY_RX_SW_VOL_PCT, Bus.rxSoftwareVolumePct)
+        p.putBoolean(KEY_SENDER_AUTO_MATCH, Bus.senderAutoMatchRate)
+        p.putString(KEY_RX_UAC_ENGINE, Bus.rxUacEngineMode.name)
+        p.putBoolean(KEY_TX_RESTORE_VOL, Bus.txRestoreVolumeOnStop)
+        p.putString(KEY_LOCAL_OUT_TARGET, Bus.localOutputTarget.name)
+        p.putBoolean(KEY_MDNS_ENABLED, Bus.mdnsEnabled)
+        p.putString(KEY_LIB_FOLDERS, Bus.libraryFolderUris.joinToString("\n"))
         p.apply()
     }
 
@@ -941,7 +1021,7 @@ fun networkFor(ctx: Context, host: String?, wifiFallback: Boolean = true): andro
 }
 
 fun formatRateKHz(rate: Int): String =
-    if (rate % 1000 == 0) "${rate / 1000} kHz" else "${rate / 1000.0} kHz"
+    if (rate % 1000 == 0) "${rate / 1000} kHz" else String.format(Locale.US, "%.1f kHz", rate / 1000.0)
 
 inline fun <reified T : Parcelable> Intent.parcelableExtra(key: String): T? =
     if (Build.VERSION.SDK_INT >= 33) getParcelableExtra(key, T::class.java)

@@ -124,11 +124,13 @@ fun SenderQualityCodecCard() {
                 AssistChip(
                     onClick = {
                         if (Bus.transport != Transport.BLUETOOTH) {
-                            Bus.codec = CodecMode.PCM; Bus.bitDepth = 24; Bus.sampleRate = 96000
+                            val targetMax = maxOf(Bus.receiverMaxSampleRateHz, 192000).coerceAtMost(768000)
+                            Bus.codec = CodecMode.PCM; Bus.bitDepth = 24
+                            Bus.sampleRate = if (targetMax >= 192000) 192000 else 96000
                         }
                     },
                     enabled = Bus.transport != Transport.BLUETOOTH,
-                    label = { Text("Hi-Res 24/96", maxLines = 1, softWrap = false) }
+                    label = { Text("Hi-Res 24/192", maxLines = 1, softWrap = false) }
                 )
                 AssistChip(
                     onClick = {
@@ -148,10 +150,44 @@ fun SenderQualityCodecCard() {
                 )
                 AssistChip(
                     onClick = {
+                        if (Bus.transport != Transport.BLUETOOTH) Bus.codec = CodecMode.PCM
+                        Bus.bitDepth = 24; Bus.sampleRate = 48000
+                        Bus.bufferMode = BufferMode.UltraLow
+                        Bus.useUdpWireless = true
+                    },
+                    label = { Text("OBS / PC USB Mixer", maxLines = 1, softWrap = false) }
+                )
+                AssistChip(
+                    onClick = {
                         Bus.codec = CodecMode.OPUS; Bus.codecBitrate = 160_000; Bus.sampleRate = 48000
                     },
                     label = { Text("BT / Saver", maxLines = 1, softWrap = false) }
                 )
+            }
+
+            if (Bus.transport != Transport.BLUETOOTH) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("Match Receiver DAC sample rate", style = MaterialTheme.typography.titleSmall)
+                        val capRate = Bus.foundPeerInfo.values
+                            .firstOrNull { it.host in Bus.selectedTargets || it.host == Bus.target }
+                            ?.maxSampleRateHz ?: Bus.receiverMaxSampleRateHz
+                        Text(
+                            "Auto-picks highest lossless rate supported by peer DAC (currently up to ${formatRateKHz(capRate)}).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = Bus.senderAutoMatchRate,
+                        onCheckedChange = { Bus.senderAutoMatchRate = it },
+                        modifier = Modifier.testTag("sender_auto_match_rate_switch")
+                    )
+                }
             }
 
             FlowRow(
@@ -233,20 +269,34 @@ fun SenderQualityCodecCard() {
                 }
             }
 
+            val selectedPeerMax = Bus.foundPeerInfo.values
+                .firstOrNull { it.host in Bus.selectedTargets || it.host == Bus.target }
+                ?.maxSampleRateHz ?: 0
+            val rateCeiling = maxOf(Bus.receiverMaxSampleRateHz, selectedPeerMax, Bus.sampleRate, 192000).coerceAtMost(768000)
+
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 if ((Bus.codec == CodecMode.PCM || Bus.codec == CodecMode.FLAC) && Bus.transport != Transport.BLUETOOTH) {
-                    FilterChip(Bus.sampleRate == 96000, { Bus.sampleRate = 96000 }, label = { Text("Studio · 96k", maxLines = 1, softWrap = false) })
+                    AudioHalHelper.ratesUpTo(rateCeiling).reversed().forEach { rateHz ->
+                        FilterChip(
+                            selected = Bus.sampleRate == rateHz,
+                            onClick = { Bus.sampleRate = rateHz },
+                            modifier = Modifier.testTag("sample_rate_${rateHz}_chip"),
+                            label = { Text(formatRateKHz(rateHz), maxLines = 1, softWrap = false) }
+                        )
+                    }
+                    FilterChip(Bus.sampleRate == 32000, { Bus.sampleRate = 32000 }, label = { Text("32 kHz", maxLines = 1, softWrap = false) })
+                } else {
+                    FilterChip(Bus.sampleRate == 48000, { Bus.sampleRate = 48000 }, label = { Text("High · 48k", maxLines = 1, softWrap = false) })
+                    if (Bus.codec != CodecMode.OPUS) {
+                        FilterChip(Bus.sampleRate == 44100, { Bus.sampleRate = 44100 }, label = { Text("CD · 44.1k", maxLines = 1, softWrap = false) })
+                        FilterChip(Bus.sampleRate == 32000, { Bus.sampleRate = 32000 }, label = { Text("Med · 32k", maxLines = 1, softWrap = false) })
+                    }
                 }
-                FilterChip(Bus.sampleRate == 48000, { Bus.sampleRate = 48000 }, label = { Text("High · 48k", maxLines = 1, softWrap = false) })
-                if (Bus.codec != CodecMode.OPUS) {
-                    FilterChip(Bus.sampleRate == 44100, { Bus.sampleRate = 44100 }, label = { Text("CD · 44.1k", maxLines = 1, softWrap = false) })
-                    FilterChip(Bus.sampleRate == 32000, { Bus.sampleRate = 32000 }, label = { Text("Med · 32k", maxLines = 1, softWrap = false) })
-                }
-                FilterChip(Bus.sampleRate == 24000, { Bus.sampleRate = 24000 }, label = { Text("Low · 24k", maxLines = 1, softWrap = false) })
-                FilterChip(Bus.sampleRate == 16000, { Bus.sampleRate = 16000 }, label = { Text("V.low · 16k", maxLines = 1, softWrap = false) })
+                FilterChip(Bus.sampleRate == 24000, { Bus.sampleRate = 24000 }, label = { Text("24 kHz", maxLines = 1, softWrap = false) })
+                FilterChip(Bus.sampleRate == 16000, { Bus.sampleRate = 16000 }, label = { Text("16 kHz", maxLines = 1, softWrap = false) })
             }
         }
     }
@@ -264,7 +314,11 @@ fun MuteModeControlCard() {
                 Column(Modifier.weight(1f).padding(end = 12.dp)) {
                     Text("Mute phone speaker", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Applies live mid-stream and restores original volume when turned off",
+                        if (Bus.txRestoreVolumeOnStop) {
+                            "Applies live mid-stream and restores original speaker volume on deliberate stop"
+                        } else {
+                            "Applies live mid-stream; keeps muted floor on stop (safety lock)"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

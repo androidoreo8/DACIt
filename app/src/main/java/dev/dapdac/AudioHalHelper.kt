@@ -25,6 +25,10 @@ data class HalReport(
 
 object AudioHalHelper {
     private val mainHandler = Handler(Looper.getMainLooper())
+    val ALL_PCM_RATES = listOf(44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000)
+
+    fun ratesUpTo(maxHz: Int): List<Int> =
+        ALL_PCM_RATES.filter { it <= maxHz }.ifEmpty { listOf(44100, 48000) }
 
     fun isUsbOutputDevice(d: AudioDeviceInfo): Boolean =
         d.type == AudioDeviceInfo.TYPE_USB_DEVICE || d.type == AudioDeviceInfo.TYPE_USB_HEADSET
@@ -131,13 +135,16 @@ object AudioHalHelper {
             compareByDescending<OutputDeviceOption> { it.isUsbDac }
                 .thenBy { it.label.lowercase() }
         )
+        val uacDevices = runCatching { UsbUacDriver.inspectAttachedDevices(ctx) }.getOrDefault(emptyList())
+        val uacMax = uacDevices.mapNotNull { it.descriptorInfo?.maxSampleRateHz }.maxOrNull() ?: 0
+        val halMax = preferred?.sampleRates?.maxOrNull() ?: 48000
+        val computedMax = maxOf(halMax, uacMax, 48000).coerceIn(44100, 768000)
+        val supportedSet = ratesUpTo(computedMax)
+
         val prefName = preferred?.let(::deviceLabel) ?: "System Output"
         val summary = buildString {
             append(prefName)
-            val rates = preferred?.sampleRates?.sorted()
-            if (!rates.isNullOrEmpty()) {
-                append(" · up to ${formatRateKHz(rates.last())}")
-            }
+            append(" · up to ${formatRateKHz(computedMax)}")
             if (anyBitPerfect) append(" · BIT_PERFECT ready")
         }
         val details = sb.toString().trim()
@@ -145,6 +152,9 @@ object AudioHalHelper {
             Bus.halSummary = summary
             Bus.halDetails = details
             Bus.halSupportsBitPerfect = anyBitPerfect
+            Bus.receiverMaxSampleRateHz = computedMax
+            Bus.receiverSupportedRates.clear()
+            Bus.receiverSupportedRates.addAll(supportedSet)
             Bus.rxOutputDevices.clear()
             Bus.rxOutputDevices.addAll(sortedOptions)
         }
@@ -164,15 +174,55 @@ object AudioHalHelper {
         return null
     }
 
-    fun pickBestMixerSampleRate(preferredRate: Int, targetDevice: AudioDeviceInfo?): Int {
-        val devRates = targetDevice?.sampleRates?.filter { it in listOf(44100, 48000, 88200, 96000, 176400, 192000) }
-            ?.sorted().orEmpty()
+    fun maxSupportedSampleRate(ctx: Context): Int {
+        val dev = resolveTargetOutputDevice(ctx)
+        val devMax = dev?.sampleRates?.maxOrNull() ?: 0
+        val uacDevs = if (Bus.rxUacEngineMode != UsbEngineMode.AndroidHal) {
+            runCatching { UsbUacDriver.inspectAttachedDevices(ctx) }.getOrDefault(emptyList())
+        } else emptyList()
+        val uacMax = uacDevs.mapNotNull { it.descriptorInfo?.maxSampleRateHz }.maxOrNull() ?: 0
+        val am = runCatching { ctx.getSystemService(AudioManager::class.java) }.getOrNull()
+        val anyMax = am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            ?.flatMap { it.sampleRates.toList() }?.maxOrNull() ?: 48000
+        return maxOf(devMax, uacMax, anyMax, 48000).coerceIn(44100, 768000)
+    }
+
+    fun buildReceiverCapabilities(ctx: Context): CapabilitiesPayload {
+        val dev = resolveTargetOutputDevice(ctx)
+        val uacDevs = runCatching { UsbUacDriver.inspectAttachedDevices(ctx) }.getOrDefault(emptyList())
+        val uacInfo = uacDevs.firstOrNull()?.descriptorInfo
+        val maxRate = maxSupportedSampleRate(ctx)
+        val rates = (dev?.sampleRates?.filter { it in ALL_PCM_RATES }.orEmpty() +
+            uacInfo?.supportedRates.orEmpty() +
+            ratesUpTo(maxRate)).distinct().sorted()
+        val isUsb = dev != null && isUsbOutputDevice(dev)
+        val supportsBp = Bus.halSupportsBitPerfect || (isUsb && Build.VERSION.SDK_INT >= 34)
+        val supportsDop = supportsBp || (uacInfo?.supportsNativeDsdOrDopAlt == true) ||
+            rates.any { it >= 176400 }
+        return CapabilitiesPayload(
+            os = "Android",
+            maxRateHz = rates.maxOrNull() ?: maxRate,
+            supportedRates = rates,
+            supportsBitPerfect = supportsBp,
+            supportsUacControl = uacInfo != null && Bus.rxUacEngineMode != UsbEngineMode.AndroidHal,
+            supportsDop = supportsDop,
+            activeOutLabel = Bus.rxActiveOutputLabel.ifBlank { dev?.let(::deviceLabel) ?: "System Output" }
+        )
+    }
+
+    fun pickBestMixerSampleRate(preferredRate: Int, targetDevice: AudioDeviceInfo?, ctx: Context? = null): Int {
+        val uacRates = if (ctx != null && Bus.rxUacEngineMode != UsbEngineMode.AndroidHal) {
+            runCatching { UsbUacDriver.inspectAttachedDevices(ctx) }.getOrDefault(emptyList())
+                .flatMap { it.descriptorInfo?.supportedRates.orEmpty() }
+        } else emptyList()
+        val devRates = (targetDevice?.sampleRates?.filter { it in ALL_PCM_RATES }.orEmpty() + uacRates)
+            .distinct().sorted()
         if (devRates.isNotEmpty()) {
             if (preferredRate in devRates) return preferredRate
             devRates.firstOrNull { it >= preferredRate }?.let { return it }
             return devRates.last()
         }
-        return if (preferredRate in listOf(44100, 48000, 96000)) preferredRate else 48000
+        return if (preferredRate in ALL_PCM_RATES) preferredRate else 48000
     }
 
     fun publishActiveOutput(dev: AudioDeviceInfo?, bitPerfect: Boolean, ctx: Context? = null) {

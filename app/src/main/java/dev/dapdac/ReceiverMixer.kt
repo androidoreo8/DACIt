@@ -63,11 +63,11 @@ class ReceiverMixer(
         onHeaderReady: (() -> Unit)? = null
     ) {
         val magic = dis.readInt()
-        val rate = dis.readInt().coerceIn(8000, 192000)
+        val rate = dis.readInt().coerceIn(8000, 768000)
         val ch = dis.readInt().coerceIn(1, 2)
         val encRaw = try { dis.readInt() } catch (_: Throwable) { ENC_PCM_16 }
         val enc = when (encRaw) {
-            ENC_PCM_24, ENC_PCM_FLOAT, ENC_FLAC, ENC_OPUS, ENC_AAC -> encRaw
+            ENC_PCM_24, ENC_PCM_FLOAT, ENC_FLAC, ENC_OPUS, ENC_AAC, ENC_DOP_64 -> encRaw
             else -> ENC_PCM_16
         }
         if (magic != MAGIC) {
@@ -82,6 +82,7 @@ class ReceiverMixer(
             ENC_FLAC -> "FLAC"
             ENC_OPUS -> "Opus"
             ENC_AAC -> "AAC"
+            ENC_DOP_64 -> "DSD64 DoP"
             else -> "16-bit PCM"
         }
         val fmtLabel = "${formatRateKHz(rate)} · $encLabel"
@@ -92,12 +93,13 @@ class ReceiverMixer(
         publishSources(force = true)
 
         val dspActive = ReceiverDspEngine.isAnyDspActive()
-        val canUseDirect = (Bus.rxDirectHal || Bus.rxVendorDirectHal) &&
+        val isDoP = enc == ENC_DOP_64
+        val canUseDirect = (Bus.rxDirectHal || Bus.rxVendorDirectHal || isDoP) &&
             !dspActive &&
             sources.size == 1 &&
             !directActive &&
             Bus.rxTestToneChannel == 0 &&
-            (enc == ENC_PCM_16 || enc == ENC_PCM_24 || enc == ENC_PCM_FLOAT) &&
+            (enc == ENC_PCM_16 || enc == ENC_PCM_24 || enc == ENC_PCM_FLOAT || enc == ENC_DOP_64) &&
             !(Bus.rxSourceMutes[id] ?: false)
 
         if (canUseDirect) {
@@ -105,7 +107,7 @@ class ReceiverMixer(
                 runDirectPcm(slot, dis, rate, ch, enc)
             } finally {
                 if (directAbortRequested.getAndSet(false) && slot.active) {
-                    // Promoted to float mixer because a second source joined or DSP activated
+                    // Promoted to float mixer because a second source joined, DSP activated, or DoP hardware unsupported
                     ensureMixerThread(rate)
                     feedDecoderIntoSlot(slot, dis, rate, ch, enc)
                 }
@@ -139,7 +141,33 @@ class ReceiverMixer(
     ) {
         val decoder = if (enc == ENC_FLAC || enc == ENC_OPUS || enc == ENC_AAC) AudioStreamDecoder(enc, rate, ch) else null
         try {
-            if (enc == ENC_PCM_16 || enc == ENC_PCM_24 || enc == ENC_PCM_FLOAT) {
+            if (enc == ENC_DOP_64) {
+                // Unpack 3-byte LE DoP v1.1 frames (2 DSD bytes/ch per DoP frame) & decimate to mixerRate
+                val dsdRateHz = rate * 16
+                val targetRate = mixerRate
+                val decimator = DsdToPcmDecimator(dsdRateHz, targetRate)
+                val framesPerChunk = maxOf(64, (rate / 100) and -64)
+                val dopChunkBytes = framesPerChunk * 6
+                val buf = ByteArray(dopChunkBytes)
+                val leftMsb = ByteArray(framesPerChunk * 2)
+                val rightMsb = ByteArray(framesPerChunk * 2)
+                val outBuf = FloatArray((framesPerChunk * 2 / decimator.dsdBytesPerOutFrame) * 2 + 8)
+                while (slot.active) {
+                    var got = 0
+                    while (got < dopChunkBytes) {
+                        val n = dis.read(buf, got, dopChunkBytes - got)
+                        if (n < 0) return
+                        got += n
+                    }
+                    val dsdBytesPerCh = DsdContainerParser.unpackDoP64Stereo24(buf, got, leftMsb, rightMsb)
+                    val floatsCount = decimator.processStereo(leftMsb, rightMsb, dsdBytesPerCh, outBuf)
+                    if (floatsCount > 0) {
+                        val slice = outBuf.copyOf(floatsCount)
+                        slot.level = slot.level * 0.55f + AudioSamples.peakFloat(slice) * 0.45f
+                        offerWithDropOldest(slot.queue, slice)
+                    }
+                }
+            } else if (enc == ENC_PCM_16 || enc == ENC_PCM_24 || enc == ENC_PCM_FLOAT) {
                 val bps = when (enc) {
                     ENC_PCM_FLOAT -> 4
                     ENC_PCM_24 -> 3
@@ -212,15 +240,16 @@ class ReceiverMixer(
     ) {
         directActive = true
         val am = ctx.getSystemService(AudioManager::class.java)
+        val isDoP = enc == ENC_DOP_64
         val mask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val bitDepth = when (enc) {
             ENC_PCM_FLOAT -> 32
-            ENC_PCM_24 -> 24
+            ENC_PCM_24, ENC_DOP_64 -> 24
             else -> 16
         }
         val wireBps = when (enc) {
             ENC_PCM_FLOAT -> 4
-            ENC_PCM_24 -> 3
+            ENC_PCM_24, ENC_DOP_64 -> 3
             else -> 2
         }
         val wireFrameBytes = wireBps * ch
@@ -230,15 +259,24 @@ class ReceiverMixer(
         val selectedDev = AudioHalHelper.resolveTargetOutputDevice(ctx)
         var bpDevice: AudioDeviceInfo? = null
         var bpAttr: AudioMixerAttributes? = null
-        if (Build.VERSION.SDK_INT >= 34 && Bus.rxDirectHal && enc != ENC_PCM_FLOAT) {
+        if (Build.VERSION.SDK_INT >= 34 && (Bus.rxDirectHal || isDoP) && enc != ENC_PCM_FLOAT) {
             val res = AudioHalHelper.tryEnableBitPerfect(am, rate, bitDepth, ch, selectedDev)
             if (res != null) {
                 bpDevice = res.first
                 bpAttr = res.second
             }
         }
+        if (Bus.rxUacEngineMode != UsbEngineMode.AndroidHal && (bpDevice != null || (selectedDev != null && AudioHalHelper.isUsbOutputDevice(selectedDev)))) {
+            runCatching { UsbUacDriver.setClockSampleRate(ctx, rate) }
+        }
         val activeOutputDev = bpDevice ?: selectedDev
         val liveBitPerfect = AtomicBoolean(bpAttr != null)
+        // Strict safety: DoP requires true hardware BIT_PERFECT or direct integer path; otherwise promote immediately to DSD->PCM decimator!
+        if (isDoP && !liveBitPerfect.get() && !AudioHalHelper.probeDirectHalSupport(rate, 24, ch, useInt32For24Bit = true) && !Bus.rxVendorDirectHal) {
+            directActive = false
+            directAbortRequested.set(true)
+            return
+        }
         val mixerAttrListener = if (Build.VERSION.SDK_INT >= 34) {
             AudioHalHelper.registerMixerAttributesListener(am) { _, dev, attrs ->
                 val isBp = attrs?.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT
@@ -249,19 +287,20 @@ class ReceiverMixer(
             }
         } else null
 
-        val preferInt32For24 = enc == ENC_PCM_24 && (
+        val preferInt32For24 = (enc == ENC_PCM_24 || isDoP) && (
             Build.VERSION.SDK_INT < 31 ||
                 (!AudioHalHelper.probeDirectHalSupport(rate, 24, ch, useInt32For24Bit = false) &&
                     AudioHalHelper.probeDirectHalSupport(rate, 24, ch, useInt32For24Bit = true))
             )
-        val useInt32Packing = enc == ENC_PCM_24 && preferInt32For24 &&
+        val useInt32Packing = (enc == ENC_PCM_24 || isDoP) && preferInt32For24 &&
             (Bus.rxVendorDirectHal || AudioHalHelper.probeDirectHalSupport(rate, 24, ch, useInt32For24Bit = true))
 
         val trackEncoding = when {
             enc == ENC_PCM_FLOAT -> AudioFormat.ENCODING_PCM_FLOAT
-            enc == ENC_PCM_24 && useInt32Packing -> AudioFormat.ENCODING_PCM_32BIT
-            enc == ENC_PCM_24 && Build.VERSION.SDK_INT >= 31 -> AudioFormat.ENCODING_PCM_24BIT_PACKED
+            (enc == ENC_PCM_24 || isDoP) && useInt32Packing -> AudioFormat.ENCODING_PCM_32BIT
+            (enc == ENC_PCM_24 || isDoP) && Build.VERSION.SDK_INT >= 31 -> AudioFormat.ENCODING_PCM_24BIT_PACKED
             enc == ENC_PCM_24 -> AudioFormat.ENCODING_PCM_FLOAT
+            isDoP -> AudioFormat.ENCODING_PCM_32BIT
             else -> AudioFormat.ENCODING_PCM_16BIT
         }
         val minBytes = AudioTrack.getMinBufferSize(rate, mask, trackEncoding)
@@ -379,6 +418,13 @@ class ReceiverMixer(
 
         fun latencyMs(): Int = (track.bufferSizeInFrames.toLong() * 1000 / rate).toInt()
         fun computeTierAndReason(): Pair<BitPerfectTier, String> {
+            if (isDoP) {
+                return if (liveBitPerfect.get()) {
+                    BitPerfectTier.BIT_PERFECT_HAL to "DoP v1.1 Unity Lock (${formatRateKHz(rate)} / DSD64)"
+                } else {
+                    BitPerfectTier.DIRECT_HAL to "DoP v1.1 Direct Unity (${formatRateKHz(rate)} / DSD64)"
+                }
+            }
             val txPath = TelemetryStore.rxSignalPath.value
             val outDepthLabel = if (trackEncoding == AudioFormat.ENCODING_PCM_32BIT) "32-bit int" else "$bitDepth-bit"
             if (txPath.reason.isNotBlank() && !txPath.bitPerfectTx) {
@@ -402,13 +448,14 @@ class ReceiverMixer(
             return BitPerfectTier.NON_BIT_PERFECT to reason
         }
 
-        val halTag = when (computeTierAndReason().first) {
-            BitPerfectTier.BIT_PERFECT_HAL -> "BIT_PERFECT HAL"
-            BitPerfectTier.DIRECT_HAL -> if (Bus.rxVendorDirectHal) "Vendor Direct HAL" else "Direct HAL"
-            BitPerfectTier.NON_BIT_PERFECT -> "OS Mixer"
+        val halTag = when {
+            isDoP -> "DoP Unity"
+            computeTierAndReason().first == BitPerfectTier.BIT_PERFECT_HAL -> "BIT_PERFECT HAL"
+            computeTierAndReason().first == BitPerfectTier.DIRECT_HAL -> if (Bus.rxVendorDirectHal) "Vendor Direct HAL" else "Direct HAL"
+            else -> "OS Mixer"
         }
         fun infoStr(drops: Int, under: Int): String =
-            "${formatRateKHz(rate)} · $ch ch · $bitDepth-bit · $halTag · ${latencyMs()} ms · underruns $under · drops $drops"
+            "${formatRateKHz(rate)} · $ch ch · ${if (isDoP) "DSD64 DoP" else "$bitDepth-bit"} · $halTag · ${latencyMs()} ms · underruns $under · drops $drops"
 
         Bus.rxMediaPaused = false
         val (initTier, initReason) = computeTierAndReason()
@@ -441,7 +488,7 @@ class ReceiverMixer(
         try {
             track.play()
             while (slot.active && !directAbortRequested.get()) {
-                if ((!Bus.rxDirectHal && !Bus.rxVendorDirectHal) || ReceiverDspEngine.isAnyDspActive() || Bus.rxTestToneChannel != 0) {
+                if ((!isDoP && !Bus.rxDirectHal && !Bus.rxVendorDirectHal) || ReceiverDspEngine.isAnyDspActive() || Bus.rxTestToneChannel != 0) {
                     directAbortRequested.set(true)
                     break
                 }
@@ -461,9 +508,10 @@ class ReceiverMixer(
                 val peak = when (enc) {
                     ENC_PCM_FLOAT -> AudioSamples.peakPcmFloatBytes(buf, got)
                     ENC_PCM_24 -> AudioSamples.peakPcm24(buf, got)
+                    ENC_DOP_64 -> 0.35f // Encapsulated DoP carrier cannot be amplitude-measured as PCM
                     else -> AudioSamples.peakPcm16(buf, got)
                 }
-                if (peak < 0.0005f) {
+                if (!isDoP && peak < 0.0005f) {
                     if (silentSinceMs == 0L) silentSinceMs = nowMs
                     else if (Bus.rxIdleStopMinutes > 0 && nowMs - silentSinceMs >= Bus.rxIdleStopMinutes * 60_000L) {
                         onIdleAutoStop?.invoke()
@@ -509,11 +557,15 @@ class ReceiverMixer(
                     directRampProgress = (directRampProgress + 0.34f).coerceAtMost(1f)
                 }
                 val rampEnv = (0.5 - 0.5 * cos(PI * directRampProgress)).toFloat()
-                val desiredTrackVol = perceptualVolumeGain(Bus.rxSoftwareVolumePct) *
-                    (if (isDucked.get()) 0.35f else 1f) * rampEnv
-                val smoothVol = curDirectVol + (desiredTrackVol - curDirectVol) * 0.45f
+                val desiredTrackVol = if (isDoP) {
+                    1f // Strict unity lock: never scale or attenuate DoP marker stream
+                } else {
+                    perceptualVolumeGain(Bus.rxSoftwareVolumePct) *
+                        (if (isDucked.get()) 0.35f else 1f) * rampEnv
+                }
+                val smoothVol = if (isDoP) 1f else curDirectVol + (desiredTrackVol - curDirectVol) * 0.45f
                 if (kotlin.math.abs(smoothVol - curDirectVol) > 0.002f || (directRampProgress >= 1f && curDirectVol != desiredTrackVol)) {
-                    curDirectVol = if (kotlin.math.abs(desiredTrackVol - smoothVol) < 0.003f) desiredTrackVol else smoothVol
+                    curDirectVol = if (isDoP || kotlin.math.abs(desiredTrackVol - smoothVol) < 0.003f) desiredTrackVol else smoothVol
                     runCatching { track.setVolume(curDirectVol) }
                 }
 
@@ -605,7 +657,11 @@ class ReceiverMixer(
     private fun ensureMixerThread(preferredRate: Int) {
         if (mixerRunning.compareAndSet(false, true)) {
             val targetDev = AudioHalHelper.resolveTargetOutputDevice(ctx)
-            mixerRate = AudioHalHelper.pickBestMixerSampleRate(preferredRate, targetDev)
+            val chosen = AudioHalHelper.pickBestMixerSampleRate(preferredRate, targetDev, ctx)
+            mixerRate = chosen
+            if (Bus.rxUacEngineMode != UsbEngineMode.AndroidHal && targetDev != null && AudioHalHelper.isUsbOutputDevice(targetDev)) {
+                runCatching { UsbUacDriver.setClockSampleRate(ctx, chosen) }
+            }
             mixerThread = thread(name = "rx-float-mixer") {
                 runFloatMixerLoop()
             }

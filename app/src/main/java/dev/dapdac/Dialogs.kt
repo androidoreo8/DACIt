@@ -408,3 +408,56 @@ private fun generateQr(text: String, size: Int = 640): Bitmap? {
         bmp
     } catch (_: Exception) { null }
 }
+
+@Composable
+fun WindowsSetupDialog(onClose: () -> Unit) {
+    val localIps = remember {
+        runCatching {
+            java.net.NetworkInterface.getNetworkInterfaces().toList()
+                .flatMap { it.inetAddresses.toList() }
+                .filterIsInstance<java.net.Inet4Address>()
+                .filter { !it.isLoopbackAddress }
+                .mapNotNull { it.hostAddress }
+        }.getOrDefault(emptyList())
+    }
+    Dialog(onDismissRequest = onClose) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(
+                Modifier.padding(20.dp).heightIn(max = 580.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Windows Companion Setup (All 5 Modes)", style = MaterialTheme.typography.titleLarge)
+                if (localIps.isNotEmpty()) {
+                    Text(
+                        "This device LAN / USB-Tether IP: ${localIps.joinToString(", ")}",
+                        style = MonoMetricStyle,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Text(
+                    "Run DACIt.Desktop.exe on Windows 10/11 (same ports 7345/7346/7347 + mDNS _dacit._tcp.):",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    "1. PC -> Android Receiver (Network / Bluetooth SPP)\n" +
+                        "Select PC Send mode in DACIt.Desktop, pick this device from discovery/BT, and start Receiver here.\n\n" +
+                        "2. PC -> Android Receiver USB Plug (Wired AOA / USB Tether)\n" +
+                        "Plug Android into PC over USB, click 'Attach USB AOA' (or enable USB Tethering) in DACIt.Desktop.\n\n" +
+                        "3. PC -> USB Plug of Sender Android -> Wireless/BT Receiver\n" +
+                        "On Sender tab choose 'PC USB Bridge -> RX', choose Network/Hotspot/BT Receiver, and attach USB in DACIt.Desktop.\n\n" +
+                        "4. Sender Android -> Windows Receiving PC (Network / BT)\n" +
+                        "Start Windows Receiver mode in DACIt.Desktop (WASAPI Shared or Exclusive), scan from Sender tab, and stream.\n\n" +
+                        "5. Sender Android -> USB Plug of PC (OBS / Mixer Mode)\n" +
+                        "Enable USB Tethering (RNDIS) on Android, stream to PC USB Tether IP using 'OBS / PC USB Mixer' preset, and route DACIt.Desktop output to VB-Cable / OBS Audio Input.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Button(
+                    onClick = onClose,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("close_windows_dialog_button")
+                ) { Text("Got it") }
+            }
+        }
+    }
+}
+

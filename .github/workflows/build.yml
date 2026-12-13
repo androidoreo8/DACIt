@@ -9,9 +9,11 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: 8.7, cache: true }
+      - name: Run Android unit & Robolectric tests
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
       - name: Build unsigned release APK
         run: gradle assembleRelease --no-daemon --stacktrace
-      - name: Sign and package DACItV5.apk.zip
+      - name: Sign and package DACItV6.apk.zip
         if: success()
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
@@ -29,23 +31,23 @@ jobs:
           mkdir -p out
           "$BUILD_TOOLS/zipalign" -f -v -p 4 \
             app/build/outputs/apk/release/app-release-unsigned.apk \
-            out/DACItV5-aligned.apk
+            out/DACItV6-aligned.apk
           "$BUILD_TOOLS/apksigner" sign \
             --ks release.jks \
             --ks-pass env:RELEASE_KEYSTORE_PASSWORD \
             --ks-key-alias "$RELEASE_KEY_ALIAS" \
             --key-pass env:RELEASE_KEY_PASSWORD \
-            --out out/DACItV5.apk \
-            out/DACItV5-aligned.apk
-          "$BUILD_TOOLS/apksigner" verify --verbose out/DACItV5.apk
-          rm -f release.jks out/DACItV5-aligned.apk
+            --out out/DACItV6.apk \
+            out/DACItV6-aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose out/DACItV6.apk
+          rm -f release.jks out/DACItV6-aligned.apk
           cd out
-          zip -r DACItV5.apk.zip DACItV5.apk
+          zip -r DACItV6.apk.zip DACItV6.apk
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: DACItV5.apk.zip
-          path: out/DACItV5.apk.zip
+          name: DACItV6.apk.zip
+          path: out/DACItV6.apk.zip
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

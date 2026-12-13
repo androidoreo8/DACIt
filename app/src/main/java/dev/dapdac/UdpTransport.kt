@@ -59,7 +59,7 @@ class UdpAudioOutputStream(
                 if (len >= 16) {
                     val bb = ByteBuffer.wrap(b, off, 16)
                     bb.int // skip magic
-                    rate = bb.int.coerceIn(8000, 192000)
+                    rate = bb.int.coerceIn(8000, 768000)
                     ch = bb.int.coerceIn(1, 2)
                     enc = bb.int
                     headerParsed = true
@@ -67,10 +67,10 @@ class UdpAudioOutputStream(
                 return
             }
 
-            val isRawPcm = enc == ENC_PCM_16 || enc == ENC_PCM_24 || enc == ENC_PCM_FLOAT
+            val isRawPcm = enc == ENC_PCM_16 || enc == ENC_PCM_24 || enc == ENC_PCM_FLOAT || enc == ENC_DOP_64
             if (isRawPcm) {
                 val align = when (enc) {
-                    ENC_PCM_24 -> 3 * ch
+                    ENC_PCM_24, ENC_DOP_64 -> 3 * ch
                     ENC_PCM_FLOAT -> 4 * ch
                     else -> 2 * ch
                 }
@@ -344,7 +344,7 @@ class UdpAudioReceiver(
                 if (bb.int != MAGIC_UDP) continue
                 val streamId = bb.int
                 val seq = bb.int
-                val rate = bb.int.coerceIn(8000, 192000)
+                val rate = bb.int.coerceIn(8000, 768000)
                 val ch = bb.get().toInt().coerceIn(1, 2)
                 val enc = bb.get().toInt()
                 val host = pkt.address.hostAddress ?: "UDP"

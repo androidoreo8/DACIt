@@ -1,0 +1,22 @@
+name: build-windows
+on: [push, workflow_dispatch]
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build & Publish DACIt.Desktop (win-x64)
+        run: >
+          dotnet publish windows/DACIt.Desktop/DACIt.Desktop.csproj
+          -c Release
+          -r win-x64
+          --self-contained false
+          -p:PublishSingleFile=true
+          -o out-win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DACItV6-Windows-x64
+          path: out-win/
