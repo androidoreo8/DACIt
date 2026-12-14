@@ -911,7 +911,7 @@ public sealed class DacItDesktopEngine : IDisposable
                 byte[] pkt = _rxUdp.Receive(ref ep);
                 var hdr = Protocol.ParseUdpHeader(pkt);
                 if (hdr == null) continue;
-                var (_, sr, ch, enc) = hdr.Value;
+                var (_, _, sr, ch, enc) = hdr.Value;
                 if (renderer == null || sr != activeSr || ch != activeCh)
                 {
                     renderer?.Dispose();
