@@ -583,7 +583,7 @@ public sealed class DacItDesktopEngine : IDisposable
         try
         {
             int effectiveRate = reqRate;
-            bool pausedFlag = false;
+            _senderPaused = false;
 
             if (transport is "net-tcp" or "net-udp")
             {
@@ -597,13 +597,13 @@ public sealed class DacItDesktopEngine : IDisposable
                     var capFrame = Protocol.BuildExtFrame(Protocol.ExtCapabilities, winCap);
                     cs.Write(capFrame, 0, capFrame.Length);
 
-                    int capMax = WaitPeerMaxRate(cs, ref pausedFlag, ct);
+                    int capMax = WaitPeerMaxRate(cs, ct);
                     if (matchDac && capMax > 0 && effectiveRate > capMax)
                     {
                         effectiveRate = capMax;
                         Log?.Invoke($"Matched Receiver DAC max sample rate: {effectiveRate} Hz");
                     }
-                    StartCmdReaderThread(cs, cs, ref pausedFlag, ct);
+                    StartCmdReaderThread(cs, cs, ct);
                 }
                 catch (Exception ex)
                 {
@@ -645,7 +645,7 @@ public sealed class DacItDesktopEngine : IDisposable
                 Log?.Invoke(aoa.Status);
                 byte[] hdr = Protocol.BuildStreamHeader(Protocol.MagicFramed, effectiveRate, 2, enc);
                 aoa.WriteBulk(hdr, hdr.Length);
-                StartAoaReturnReader(aoa, ref pausedFlag, ct);
+                StartAoaReturnReader(aoa, ct);
             }
             else if (transport == "bt-spp")
             {
@@ -671,7 +671,7 @@ public sealed class DacItDesktopEngine : IDisposable
                     Thread.Sleep(3);
                     continue;
                 }
-                if (pausedFlag) continue;
+                if (_senderPaused) continue;
 
                 float[] pcmFloats = rawBuf;
                 int pcmFloatCount = floats;
@@ -735,7 +735,9 @@ public sealed class DacItDesktopEngine : IDisposable
         }
     }
 
-    private static int WaitPeerMaxRate(NetworkStream cs, ref bool paused, CancellationToken ct)
+    private volatile bool _senderPaused;
+
+    private static int WaitPeerMaxRate(NetworkStream cs, CancellationToken ct)
     {
         int found = 0;
         var parser = new ControlStreamParser(_ => { }, (t, p) =>
@@ -762,13 +764,17 @@ public sealed class DacItDesktopEngine : IDisposable
         return found;
     }
 
-    private void StartCmdReaderThread(Stream inStream, Stream replyStream, ref bool pausedFlag, CancellationToken ct)
+    private void StartCmdReaderThread(Stream inStream, Stream replyStream, CancellationToken ct)
     {
-        bool localPaused = pausedFlag;
         new Thread(() =>
         {
             var parser = new ControlStreamParser(
-                b => GsmtcMediaBridge.HandleIncomingCommand(b, ref localPaused),
+                b =>
+                {
+                    bool p = _senderPaused;
+                    GsmtcMediaBridge.HandleIncomingCommand(b, ref p);
+                    _senderPaused = p;
+                },
                 (t, p) =>
                 {
                     if (t == Protocol.ExtPing)
@@ -791,13 +797,17 @@ public sealed class DacItDesktopEngine : IDisposable
         }) { IsBackground = true }.Start();
     }
 
-    private void StartAoaReturnReader(UsbAoaHost aoa, ref bool pausedFlag, CancellationToken ct)
+    private void StartAoaReturnReader(UsbAoaHost aoa, CancellationToken ct)
     {
-        bool localPaused = pausedFlag;
         new Thread(() =>
         {
             var parser = new ControlStreamParser(
-                b => GsmtcMediaBridge.HandleIncomingCommand(b, ref localPaused),
+                b =>
+                {
+                    bool p = _senderPaused;
+                    GsmtcMediaBridge.HandleIncomingCommand(b, ref p);
+                    _senderPaused = p;
+                },
                 (t, p) =>
                 {
                     if (t == Protocol.ExtPing)

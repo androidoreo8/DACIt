@@ -41,7 +41,7 @@ public static class WasapiEngine
 
     private enum EDataFlow { eRender = 0, eCapture = 1, eAll = 2 }
     private enum ERole { eConsole = 0, eMultimedia = 1, eCommunications = 2 }
-    private enum AUDCLNT_SHAREMODE { SHARED = 0, EXCLUSIVE = 1 }
+    public enum AUDCLNT_SHAREMODE { SHARED = 0, EXCLUSIVE = 1 }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PropertyKey
@@ -168,14 +168,23 @@ public static class WasapiEngine
                 if (hr != 0 || mixPtr == IntPtr.Zero) throw new COMException("GetMixFormat failed", hr);
                 try
                 {
-                    var mix = Marshal.PtrToStructure<WaveFormatExtensible>(mixPtr);
+                    ushort tag = (ushort)Marshal.ReadInt16(mixPtr, 0);
+                    ushort mixCh = (ushort)Marshal.ReadInt16(mixPtr, 2);
+                    int mixSr = Marshal.ReadInt32(mixPtr, 4);
+                    ushort mixBits = (ushort)Marshal.ReadInt16(mixPtr, 14);
+                    ushort cbSize = (ushort)Marshal.ReadInt16(mixPtr, 16);
+                    bool isFloat = tag == 3;
+                    if (tag == 0xFFFE && cbSize >= 22)
+                    {
+                        var mixExt = Marshal.PtrToStructure<WaveFormatExtensible>(mixPtr);
+                        isFloat = mixExt.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+                    }
                     hr = client.Initialize(AUDCLNT_SHAREMODE.SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200_000, 0, mixPtr, ref sess);
                     if (hr != 0) throw new COMException("WASAPI Loopback Initialize failed", hr);
                     var capIid = IID_IAudioCaptureClient;
                     client.GetService(ref capIid, out var capObj);
                     client.Start();
-                    bool isFloat = mix.wFormatTag == 3 || (mix.wFormatTag == 0xFFFE && mix.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
-                    return new WasapiLoopbackCapture(client, (IAudioCaptureClient)capObj, (int)mix.nSamplesPerSec, mix.nChannels, mix.wBitsPerSample, isFloat);
+                    return new WasapiLoopbackCapture(client, (IAudioCaptureClient)capObj, mixSr, mixCh, mixBits, isFloat);
                 }
                 finally { Marshal.FreeCoTaskMem(mixPtr); }
             }
@@ -302,65 +311,65 @@ public static class WasapiEngine
     [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IMMDeviceEnumerator
     {
-        int EnumAudioEndpoints(EDataFlow dataFlow, uint dwStateMask, out IMMDeviceCollection ppDevices);
-        int GetDefaultAudioEndpoint(EDataFlow dataFlow, ERole role, out IMMDevice ppEndpoint);
-        int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IMMDevice ppDevice);
+        [PreserveSig] int EnumAudioEndpoints(EDataFlow dataFlow, uint dwStateMask, out IMMDeviceCollection ppDevices);
+        [PreserveSig] int GetDefaultAudioEndpoint(EDataFlow dataFlow, ERole role, out IMMDevice ppEndpoint);
+        [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, out IMMDevice ppDevice);
     }
 
     [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IMMDeviceCollection
     {
-        int GetCount(out uint pcDevices);
-        int Item(uint nDevice, out IMMDevice ppDevice);
+        [PreserveSig] int GetCount(out uint pcDevices);
+        [PreserveSig] int Item(uint nDevice, out IMMDevice ppDevice);
     }
 
     [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IMMDevice
     {
-        int Activate(ref Guid iid, uint dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
-        int OpenPropertyStore(uint stgmAccess, out IPropertyStore ppProperties);
-        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
-        int GetState(out uint pdwState);
+        [PreserveSig] int Activate(ref Guid iid, uint dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+        [PreserveSig] int OpenPropertyStore(uint stgmAccess, out IPropertyStore ppProperties);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+        [PreserveSig] int GetState(out uint pdwState);
     }
 
     [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IPropertyStore
     {
-        int GetCount(out uint cProps);
-        int GetAt(uint iProp, out PropertyKey pkey);
-        int GetValue(ref PropertyKey key, out PropVariant pv);
+        [PreserveSig] int GetCount(out uint cProps);
+        [PreserveSig] int GetAt(uint iProp, out PropertyKey pkey);
+        [PreserveSig] int GetValue(ref PropertyKey key, out PropVariant pv);
     }
 
     [ComImport, Guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     public interface IAudioClient
     {
-        int Initialize(AUDCLNT_SHAREMODE ShareMode, uint StreamFlags, long hnsBufferDuration, long hnsPeriodicity, IntPtr pFormat, ref Guid AudioSessionGuid);
-        int GetBufferSize(out uint pNumBufferFrames);
-        int GetStreamLatency(out long phnsLatency);
-        int GetCurrentPadding(out uint pNumPaddingFrames);
-        int IsFormatSupported(AUDCLNT_SHAREMODE ShareMode, IntPtr pFormat, out IntPtr ppClosestMatch);
-        int GetMixFormat(out IntPtr ppDeviceFormat);
-        int GetDevicePeriod(out long phnsDefaultDevicePeriod, out long phnsMinimumDevicePeriod);
-        int Start();
-        int Stop();
-        int Reset();
-        int SetEventHandle(IntPtr eventHandle);
-        int GetService(ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
+        [PreserveSig] int Initialize(AUDCLNT_SHAREMODE ShareMode, uint StreamFlags, long hnsBufferDuration, long hnsPeriodicity, IntPtr pFormat, ref Guid AudioSessionGuid);
+        [PreserveSig] int GetBufferSize(out uint pNumBufferFrames);
+        [PreserveSig] int GetStreamLatency(out long phnsLatency);
+        [PreserveSig] int GetCurrentPadding(out uint pNumPaddingFrames);
+        [PreserveSig] int IsFormatSupported(AUDCLNT_SHAREMODE ShareMode, IntPtr pFormat, out IntPtr ppClosestMatch);
+        [PreserveSig] int GetMixFormat(out IntPtr ppDeviceFormat);
+        [PreserveSig] int GetDevicePeriod(out long phnsDefaultDevicePeriod, out long phnsMinimumDevicePeriod);
+        [PreserveSig] int Start();
+        [PreserveSig] int Stop();
+        [PreserveSig] int Reset();
+        [PreserveSig] int SetEventHandle(IntPtr eventHandle);
+        [PreserveSig] int GetService(ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
     }
 
     [ComImport, Guid("C8ADBD64-E71E-48A0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     public interface IAudioCaptureClient
     {
-        int GetBuffer(out IntPtr ppData, out uint pNumFramesToRead, out uint pdwFlags, out ulong pu64DevicePosition, out ulong pu64QPCPosition);
-        int ReleaseBuffer(uint NumFramesRead);
-        int GetNextPacketSize(out uint pNumFramesInNextPacket);
+        [PreserveSig] int GetBuffer(out IntPtr ppData, out uint pNumFramesToRead, out uint pdwFlags, out ulong pu64DevicePosition, out ulong pu64QPCPosition);
+        [PreserveSig] int ReleaseBuffer(uint NumFramesRead);
+        [PreserveSig] int GetNextPacketSize(out uint pNumFramesInNextPacket);
     }
 
     [ComImport, Guid("F294ACFC-3146-4483-A7BF-ADDCA7C260E2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     public interface IAudioRenderClient
     {
-        int GetBuffer(uint NumFramesRequested, out IntPtr ppData);
-        int ReleaseBuffer(uint NumFramesWritten, uint dwFlags);
+        [PreserveSig] int GetBuffer(uint NumFramesRequested, out IntPtr ppData);
+        [PreserveSig] int ReleaseBuffer(uint NumFramesWritten, uint dwFlags);
     }
 }
 
