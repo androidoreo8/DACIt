@@ -12,10 +12,15 @@ public static class Protocol
     public const int Port = 7345;
     public const int DiscoPort = 7346;
     public const int CmdPort = 7347;
+    public const int MicPort = 7348;
 
     public const int Magic = 0x44414331;
     public const int MagicFramed = 0x44414332;
     public const int MagicUdp = 0x44414333;
+    public const int MagicUdpFrag = 0x44414334;
+
+    public const byte UdpFlagCodecConfig = 0x01;
+    public const byte UdpFlagKeyframe = 0x02;
 
     public const byte PktAudio = 1;
     public const byte PktCmd = 2;
@@ -56,9 +61,16 @@ public static class Protocol
     public const byte ExtCapabilities = 0x07;
     public const byte ExtRateNegotiate = 0x08;
     public const byte ExtClockSync = 0x09;
+    public const byte ExtCodecConfig = 0x0A;
 
     public const int UdpHeaderSize = 18;
+    public const int UdpFragHeaderSize = 26;
     public const int UdpMaxPcmPayload = 1344;
+    public const int UdpMaxFragPayload = 1200;
+    public const int UdpMaxReassembledBytes = 131_072;
+    public const int UdpMaxFragCount = 128;
+
+    public static int SeqDiff(int a, int b) => unchecked(a - b);
 
     public static byte[] BuildStreamHeader(int magic, int sampleRate, int channels, int enc)
     {
@@ -181,6 +193,106 @@ public static class Protocol
         return (sid, seq, sr, ch, enc);
     }
 
+    public static byte[] BuildPingFrame(long senderTimestampNs)
+    {
+        Span<byte> p = stackalloc byte[8];
+        BinaryPrimitives.WriteInt64BigEndian(p, senderTimestampNs);
+        return BuildExtFrame(ExtPing, p);
+    }
+
+    public static long? ParsePongSenderNs(ReadOnlySpan<byte> pongPayload)
+    {
+        if (pongPayload.Length < 8) return null;
+        return BinaryPrimitives.ReadInt64BigEndian(pongPayload[..8]);
+    }
+
+    public static byte[] BuildCodecConfigFrame(int enc, int sampleRate, int channels, ReadOnlySpan<byte> csd0)
+    {
+        var payload = new byte[10 + csd0.Length];
+        payload[0] = (byte)enc;
+        payload[1] = (byte)channels;
+        BinaryPrimitives.WriteInt32BigEndian(payload.AsSpan(2, 4), sampleRate);
+        BinaryPrimitives.WriteInt32BigEndian(payload.AsSpan(6, 4), csd0.Length);
+        csd0.CopyTo(payload.AsSpan(10));
+        return BuildExtFrame(ExtCodecConfig, payload);
+    }
+
+    public static (int Enc, int SampleRate, int Channels, byte[] Csd0)? ParseCodecConfigPayload(ReadOnlySpan<byte> payload)
+    {
+        if (payload.Length < 10) return null;
+        int enc = payload[0];
+        int ch = Math.Clamp((int)payload[1], 1, 2);
+        int sr = Math.Clamp(BinaryPrimitives.ReadInt32BigEndian(payload.Slice(2, 4)), 8000, 768000);
+        int csdLen = BinaryPrimitives.ReadInt32BigEndian(payload.Slice(6, 4));
+        if (csdLen < 0 || 10 + csdLen > payload.Length) return null;
+        return (enc, sr, ch, payload.Slice(10, csdLen).ToArray());
+    }
+
+    public static List<byte[]> BuildUdpFragPackets(int streamId, int frameSeq, int sampleRate, int channels, int enc, byte flags, ReadOnlySpan<byte> framePayload, int maxFragPayload = UdpMaxFragPayload)
+    {
+        int safeMax = Math.Clamp(maxFragPayload, 64, 1400);
+        int fragCount = Math.Max(1, (framePayload.Length + safeMax - 1) / safeMax);
+        var list = new List<byte[]>(fragCount);
+        int pos = 0;
+        for (int idx = 0; idx < fragCount; idx++)
+        {
+            int take = Math.Min(safeMax, framePayload.Length - pos);
+            var pkt = new byte[UdpFragHeaderSize + take];
+            BinaryPrimitives.WriteInt32BigEndian(pkt.AsSpan(0, 4), MagicUdpFrag);
+            BinaryPrimitives.WriteInt32BigEndian(pkt.AsSpan(4, 4), streamId);
+            BinaryPrimitives.WriteInt32BigEndian(pkt.AsSpan(8, 4), frameSeq);
+            BinaryPrimitives.WriteInt32BigEndian(pkt.AsSpan(12, 4), sampleRate);
+            pkt[16] = (byte)channels;
+            pkt[17] = (byte)enc;
+            pkt[18] = flags;
+            pkt[19] = (byte)idx;
+            pkt[20] = (byte)fragCount;
+            pkt[21] = 0;
+            BinaryPrimitives.WriteInt32BigEndian(pkt.AsSpan(22, 4), framePayload.Length);
+            if (take > 0) framePayload.Slice(pos, take).CopyTo(pkt.AsSpan(UdpFragHeaderSize));
+            list.Add(pkt);
+            pos += take;
+        }
+        return list;
+    }
+
+    public static ParsedUdpDatagram? ParseUdpDatagram(byte[] pkt, int length)
+    {
+        if (length < UdpHeaderSize) return null;
+        int magic = BinaryPrimitives.ReadInt32BigEndian(pkt.AsSpan(0, 4));
+        if (magic == MagicUdp)
+        {
+            if (length <= UdpHeaderSize) return null;
+            int sid = BinaryPrimitives.ReadInt32BigEndian(pkt.AsSpan(4, 4));
+            int seq = BinaryPrimitives.ReadInt32BigEndian(pkt.AsSpan(8, 4));
+            int sr = Math.Clamp(BinaryPrimitives.ReadInt32BigEndian(pkt.AsSpan(12, 4)), 8000, 768000);
+            int ch = Math.Clamp((int)pkt[16], 1, 2);
+            int enc = pkt[17];
+            var payload = new byte[length - UdpHeaderSize];
+            Buffer.BlockCopy(pkt, UdpHeaderSize, payload, 0, payload.Length);
+            return new ParsedUdpDatagram(false, sid, seq, sr, ch, enc, 0, 0, 1, payload.Length, payload);
+        }
+        if (magic == MagicUdpFrag)
+        {
+            if (length < UdpFragHeaderSize) return null;
+            int sid = BinaryPrimitives.ReadInt32BigEndian(pkt.AsSpan(4, 4));
+            int seq = BinaryPrimitives.ReadInt32BigEndian(pkt.AsSpan(8, 4));
+            int sr = Math.Clamp(BinaryPrimitives.ReadInt32BigEndian(pkt.AsSpan(12, 4)), 8000, 768000);
+            int ch = Math.Clamp((int)pkt[16], 1, 2);
+            int enc = pkt[17];
+            byte flags = pkt[18];
+            int fragIdx = pkt[19];
+            int fragCount = pkt[20];
+            int totalLen = BinaryPrimitives.ReadInt32BigEndian(pkt.AsSpan(22, 4));
+            if (fragCount <= 0 || fragCount > UdpMaxFragCount || fragIdx >= fragCount) return null;
+            if (totalLen < 0 || totalLen > UdpMaxReassembledBytes) return null;
+            var payload = new byte[length - UdpFragHeaderSize];
+            if (payload.Length > 0) Buffer.BlockCopy(pkt, UdpFragHeaderSize, payload, 0, payload.Length);
+            return new ParsedUdpDatagram(true, sid, seq, sr, ch, enc, flags, fragIdx, fragCount, totalLen, payload);
+        }
+        return null;
+    }
+
     public static bool ReadFully(Stream s, byte[] buf, int offset, int count)
     {
         int read = 0;
@@ -192,6 +304,24 @@ public static class Protocol
         }
         return true;
     }
+}
+
+public sealed record ParsedUdpDatagram(
+    bool IsExtended,
+    int StreamId,
+    int Seq,
+    int SampleRate,
+    int Channels,
+    int Encoding,
+    byte Flags,
+    int FragIdx,
+    int FragCount,
+    int TotalFrameLen,
+    byte[] Payload
+)
+{
+    public bool IsCodecConfig => (Flags & Protocol.UdpFlagCodecConfig) != 0;
+    public bool IsFragmented => IsExtended && FragCount > 1;
 }
 
 public sealed record PeerCapabilities(

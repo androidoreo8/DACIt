@@ -108,6 +108,16 @@ internal sealed class MainForm : Form
     private readonly Label _rxNowPlayingLbl = new() { Text = "No active stream", AutoSize = true };
 
     private readonly Label _ipBannerLbl = new() { AutoSize = true };
+    private readonly ComboBox _latencyCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
+    private readonly Button _adbSetupBtn = new() { Text = "Setup ADB Tunnel" };
+    private readonly Button _adbRemoveBtn = new() { Text = "Remove ADB" };
+    private readonly Button _duplexBtn = new() { Text = "Start Two-Way Duplex" };
+    private readonly ComboBox _micOutCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly CheckBox _micMuteChk = new() { Text = "Mute Mic", AutoSize = true };
+    private readonly TrackBar _micGainBar = new() { Minimum = 0, Maximum = 200, Value = 100, TickStyle = TickStyle.None };
+    private readonly Label _micGainLbl = new() { Text = "100%", AutoSize = true };
+    private readonly Button _micStartBtn = new() { Text = "Start Mic RX (:7348)" };
+    private readonly Label _telemetryLbl = new() { Text = "RTT —  |  Jitter —  |  Buf —  |  Loss 0.0%  |  PLC 0  |  Reord 0", AutoSize = true };
     private readonly Label _peerCapLbl = new() { Text = "Receiver Caps: unknown (scan or connect)", AutoSize = true };
     private readonly ListBox _logBox = new();
 
@@ -117,10 +127,10 @@ internal sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "DACIt V6 — Windows Audio Bridge & Receiver";
-        Size = new Size(920, 740);
-        MinimumSize = new Size(820, 660);
-        BackColor = Color.FromArgb(18, 21, 28);
+        Text = "DACIt V6 — Windows Audio Bridge, Duplex Relay & Mic Receiver";
+        Size = new Size(980, 820);
+        MinimumSize = new Size(880, 720);
+        BackColor = Color.FromArgb(11, 14, 20);
         ForeColor = Color.FromArgb(236, 240, 248);
         Font = new Font("Segoe UI", 9.5f);
 
@@ -152,21 +162,29 @@ internal sealed class MainForm : Form
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = true,
             Padding = new Padding(8),
-            BackColor = Color.FromArgb(26, 31, 42)
+            BackColor = Color.FromArgb(22, 28, 39)
         };
         var titleLbl = new Label
         {
             Text = "DACIt V6 Windows Suite",
             Font = new Font("Segoe UI", 13f, FontStyle.Bold),
-            ForeColor = Color.FromArgb(110, 204, 255),
+            ForeColor = Color.FromArgb(127, 162, 255),
             AutoSize = true,
-            Margin = new Padding(4, 2, 16, 2)
+            Margin = new Padding(4, 2, 12, 2)
         };
-        _ipBannerLbl.ForeColor = Color.FromArgb(165, 224, 185);
+        _ipBannerLbl.ForeColor = Color.FromArgb(74, 217, 184);
         _ipBannerLbl.Margin = new Padding(4, 6, 12, 2);
-        var refreshBtn = StyleButton(new Button { Text = "Refresh Audio / BT / IP" });
+        _latencyCombo.Items.AddRange(new object[] { "Ultra-Low (15ms)", "Auto Adaptive", "Safe (40ms)" });
+        _latencyCombo.SelectedIndex = 1;
+        StyleInput(_latencyCombo);
+        var refreshBtn = StyleButton(new Button { Text = "Refresh Devices" });
         refreshBtn.Click += (_, _) => RefreshDevicesAndIps();
-        topPanel.Controls.AddRange(new Control[] { titleLbl, _ipBannerLbl, refreshBtn });
+        StyleButton(_adbSetupBtn);
+        StyleButton(_adbRemoveBtn);
+        StylePrimaryButton(_duplexBtn);
+        _telemetryLbl.ForeColor = Color.FromArgb(243, 181, 98);
+        _telemetryLbl.Margin = new Padding(6, 6, 6, 2);
+        topPanel.Controls.AddRange(new Control[] { titleLbl, _ipBannerLbl, _latencyCombo, _adbSetupBtn, _adbRemoveBtn, _duplexBtn, refreshBtn, _telemetryLbl });
         root.Controls.Add(topPanel, 0, 0);
         root.SetColumnSpan(topPanel, 2);
 
@@ -226,34 +244,36 @@ internal sealed class MainForm : Form
         txGroup.Controls.Add(txTbl);
         root.Controls.Add(txGroup, 0, 1);
 
-        // Right Card: Android -> PC (Topologies 4 & 5)
-        var rxGroup = MakeCard("PC Receiver (Topologies 4–5: Android -> PC / OBS USB Mixer)");
-        var rxTbl = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 8, Padding = new Padding(8) };
+        // Right Card: Android -> PC (Speaker RX + Dedicated Mic RX :7348)
+        var rxGroup = MakeCard("PC Receiver & Mic Uplink (:7345 Audio / :7348 Mic)");
+        var rxTbl = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 11, Padding = new Padding(8) };
         rxTbl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
         rxTbl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
         StyleInput(_rxOutCombo);
+        StyleInput(_micOutCombo);
         StyleButton(_rxObsPresetBtn);
         StylePrimaryButton(_rxStartBtn);
+        StylePrimaryButton(_micStartBtn);
 
         AddRow(rxTbl, 0, "Output Device", _rxOutCombo);
         rxTbl.Controls.Add(_rxExclusiveChk, 0, 1);
         rxTbl.SetColumnSpan(_rxExclusiveChk, 2);
 
         var volRow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
-        _rxVolBar.Width = 210;
+        _rxVolBar.Width = 200;
         volRow.Controls.Add(_rxVolBar);
         volRow.Controls.Add(_rxVolLbl);
         AddRow(rxTbl, 2, "SW Volume", volRow);
 
-        rxTbl.Controls.Add(_rxObsPresetBtn, 0, 3);
-        rxTbl.SetColumnSpan(_rxObsPresetBtn, 2);
-
-        rxTbl.Controls.Add(_rxStartBtn, 0, 4);
-        rxTbl.SetColumnSpan(_rxStartBtn, 2);
+        var rxBtnRow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
+        rxBtnRow.Controls.Add(_rxObsPresetBtn);
+        rxBtnRow.Controls.Add(_rxStartBtn);
+        rxTbl.Controls.Add(rxBtnRow, 0, 3);
+        rxTbl.SetColumnSpan(rxBtnRow, 2);
 
         _rxNowPlayingLbl.ForeColor = Color.FromArgb(145, 214, 255);
-        rxTbl.Controls.Add(_rxNowPlayingLbl, 0, 5);
+        rxTbl.Controls.Add(_rxNowPlayingLbl, 0, 4);
         rxTbl.SetColumnSpan(_rxNowPlayingLbl, 2);
 
         var mediaRow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
@@ -268,16 +288,31 @@ internal sealed class MainForm : Form
         bVm.Click += (_, _) => _engine.SendRemoteCommand(Protocol.CmdVolDown);
         bVp.Click += (_, _) => _engine.SendRemoteCommand(Protocol.CmdVolUp);
         mediaRow.Controls.AddRange(new Control[] { bPrev, bPlay, bNext, bVm, bVp });
-        AddRow(rxTbl, 6, "Remote Media", mediaRow);
+        AddRow(rxTbl, 5, "Remote Media", mediaRow);
+
+        var micSep = new Label { Text = "── Android Microphone Receiver (:7348) ──", ForeColor = Color.FromArgb(74, 217, 184), AutoSize = true, Margin = new Padding(0, 6, 0, 2) };
+        rxTbl.Controls.Add(micSep, 0, 6);
+        rxTbl.SetColumnSpan(micSep, 2);
+
+        AddRow(rxTbl, 7, "Mic Output", _micOutCombo);
+
+        var micVolRow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
+        _micGainBar.Width = 175;
+        micVolRow.Controls.Add(_micGainBar);
+        micVolRow.Controls.Add(_micGainLbl);
+        micVolRow.Controls.Add(_micMuteChk);
+        AddRow(rxTbl, 8, "Mic Gain", micVolRow);
+
+        rxTbl.Controls.Add(_micStartBtn, 0, 9);
+        rxTbl.SetColumnSpan(_micStartBtn, 2);
 
         var tipLbl = new Label
         {
-            Text = "Topology 5 (OBS/Mixer): Plug USB cable, enable USB Tethering on Android,\n" +
-                   "start PC Receiver, then pick 'OBS / USB Tether Mixer Preset' -> Virtual Cable.",
+            Text = "Duplex tip: Pick VB-Cable/VoiceMeeter as Mic Output so Discord/OBS hears your phone mic.",
             ForeColor = Color.FromArgb(165, 175, 195),
             AutoSize = true
         };
-        rxTbl.Controls.Add(tipLbl, 0, 7);
+        rxTbl.Controls.Add(tipLbl, 0, 10);
         rxTbl.SetColumnSpan(tipLbl, 2);
 
         rxGroup.Controls.Add(rxTbl);
@@ -298,8 +333,77 @@ internal sealed class MainForm : Form
     {
         _engine.Log += msg => BeginInvoke(() => AppendLog(msg));
         _engine.NowPlayingChanged += np => BeginInvoke(() => _rxNowPlayingLbl.Text = np);
-        _engine.SenderStopped += () => BeginInvoke(() => _txStartBtn.Text = "Start PC Sender");
-        _engine.ReceiverStopped += () => BeginInvoke(() => _rxStartBtn.Text = "Start PC Receiver (LAN + USB Tether + BT SPP)");
+        _engine.TelemetryChanged += line => BeginInvoke(() => _telemetryLbl.Text = line);
+        _engine.SenderStopped += () => BeginInvoke(() => { _txStartBtn.Text = "Start PC Sender"; UpdateDuplexLabel(); });
+        _engine.ReceiverStopped += () => BeginInvoke(() => { _rxStartBtn.Text = "Start PC Receiver (LAN + USB Tether + BT SPP)"; UpdateDuplexLabel(); });
+        _engine.MicReceiverStopped += () => BeginInvoke(() => { _micStartBtn.Text = "Start Mic RX (:7348)"; UpdateDuplexLabel(); });
+
+        _latencyCombo.SelectedIndexChanged += (_, _) =>
+        {
+            _engine.ActiveLatencyProfile = _latencyCombo.SelectedIndex switch
+            {
+                0 => LatencyProfile.UltraLow,
+                2 => LatencyProfile.Safe40ms,
+                _ => LatencyProfile.AutoAdaptive
+            };
+            AppendLog($"Latency profile set to {_latencyCombo.SelectedItem}");
+        };
+
+        _adbSetupBtn.Click += (_, _) =>
+        {
+            var (ok, msg) = AdbTunnel.SetupTunnel();
+            AppendLog(msg);
+            if (ok)
+            {
+                _txHostBox.Text = "127.0.0.1";
+                _txTopologyCombo.SelectedIndex = 0; // TCP over ADB tunnel
+            }
+        };
+
+        _adbRemoveBtn.Click += (_, _) =>
+        {
+            var (_, msg) = AdbTunnel.RemoveTunnel();
+            AppendLog(msg);
+        };
+
+        _duplexBtn.Click += (_, _) =>
+        {
+            if (_engine.IsSending && _engine.IsMicReceiving)
+            {
+                _engine.StopSender();
+                _engine.StopMicReceiver();
+                UpdateDuplexLabel();
+                return;
+            }
+            if (!_engine.IsSending) _txStartBtn.PerformClick();
+            if (!_engine.IsMicReceiving) _micStartBtn.PerformClick();
+            UpdateDuplexLabel();
+        };
+
+        _micGainBar.Scroll += (_, _) =>
+        {
+            _micGainLbl.Text = $"{_micGainBar.Value}%";
+            _engine.MicGain = _micGainBar.Value / 100f;
+        };
+
+        _micMuteChk.CheckedChanged += (_, _) => _engine.MicMuted = _micMuteChk.Checked;
+
+        _micStartBtn.Click += (_, _) =>
+        {
+            if (_engine.IsMicReceiving)
+            {
+                _engine.StopMicReceiver();
+                _micStartBtn.Text = "Start Mic RX (:7348)";
+                UpdateDuplexLabel();
+                return;
+            }
+            string? micOutId = _micOutCombo.SelectedIndex >= 0 && _micOutCombo.SelectedIndex < _endpoints.Count
+                ? _endpoints[_micOutCombo.SelectedIndex].Id
+                : null;
+            _engine.StartMicReceiver(micOutId);
+            _micStartBtn.Text = "Stop Mic RX (:7348)";
+            UpdateDuplexLabel();
+        };
 
         _txScanBtn.Click += (_, _) => ScanPeers();
         _txPeerCombo.SelectedIndexChanged += (_, _) =>
@@ -400,15 +504,22 @@ internal sealed class MainForm : Form
         _endpoints.AddRange(WasapiEngine.ListRenderEndpoints());
         _txCaptureCombo.Items.Clear();
         _rxOutCombo.Items.Clear();
+        _micOutCombo.Items.Clear();
         foreach (var ep in _endpoints)
         {
             _txCaptureCombo.Items.Add(ep.FriendlyName);
             _rxOutCombo.Items.Add(ep.FriendlyName);
+            _micOutCombo.Items.Add(ep.FriendlyName);
         }
         var def = WasapiEngine.GetDefaultRenderEndpoint();
         int defIdx = def != null ? _endpoints.FindIndex(e => e.Id == def.Id) : 0;
+        int cableIdx = _endpoints.FindIndex(e =>
+            e.FriendlyName.Contains("CABLE", StringComparison.OrdinalIgnoreCase)
+            || e.FriendlyName.Contains("VoiceMeeter", StringComparison.OrdinalIgnoreCase)
+            || e.FriendlyName.Contains("Virtual", StringComparison.OrdinalIgnoreCase));
         if (_txCaptureCombo.Items.Count > 0) _txCaptureCombo.SelectedIndex = Math.Max(0, defIdx);
         if (_rxOutCombo.Items.Count > 0) _rxOutCombo.SelectedIndex = Math.Max(0, defIdx);
+        if (_micOutCombo.Items.Count > 0) _micOutCombo.SelectedIndex = cableIdx >= 0 ? cableIdx : Math.Max(0, defIdx);
 
         _btDevices.Clear();
         _btDevices.AddRange(BluetoothSpp.ListPairedDevices());
@@ -421,6 +532,13 @@ internal sealed class MainForm : Form
             ? $"PC IPs (Wi-Fi / USB Tether): {string.Join(" , ", ips)}"
             : "No active IPv4 interface detected";
         AppendLog($"Refreshed {_endpoints.Count} audio outputs, {_btDevices.Count} Bluetooth peers.");
+    }
+
+    private void UpdateDuplexLabel()
+    {
+        _duplexBtn.Text = (_engine.IsSending && _engine.IsMicReceiving)
+            ? "Stop Two-Way Duplex"
+            : "Start Two-Way Duplex";
     }
 
     private void ScanPeers()
@@ -496,20 +614,46 @@ public sealed class DacItDesktopEngine : IDisposable
     public MdnsAndDiscovery Discovery { get; } = new();
     public event Action<string>? Log;
     public event Action<string>? NowPlayingChanged;
+    public event Action<string>? TelemetryChanged;
     public event Action? SenderStopped;
     public event Action? ReceiverStopped;
+    public event Action? MicReceiverStopped;
 
     public volatile bool IsSending;
     public volatile bool IsReceiving;
+    public volatile bool IsMicReceiving;
     public volatile float SoftwareGain = 1.0f;
+    public volatile float MicGain = 1.0f;
+    public volatile bool MicMuted;
+    public volatile LatencyProfile ActiveLatencyProfile = LatencyProfile.AutoAdaptive;
+    private volatile float _lastRttMs;
+    private volatile bool _rxMediaPaused;
 
     private CancellationTokenSource? _txCts;
     private CancellationTokenSource? _rxCts;
+    private CancellationTokenSource? _micCts;
     private TcpListener? _rxTcp;
     private TcpListener? _rxCmdTcp;
     private UdpClient? _rxUdp;
+    private TcpListener? _micTcp;
+    private UdpClient? _micUdp;
     private IntPtr _rxBtSock = IntPtr.Zero;
-    private readonly ConcurrentBag<Stream> _activeRxCmdReplies = new();
+    private readonly ConcurrentDictionary<int, Stream> _activeRxCmdReplies = new();
+    private int _nextCmdClientId;
+
+    private int RenderBufferMs() => ActiveLatencyProfile switch
+    {
+        LatencyProfile.UltraLow => 15,
+        LatencyProfile.Safe40ms => 45,
+        _ => 25
+    };
+
+    private int LoopbackBufferMs() => ActiveLatencyProfile switch
+    {
+        LatencyProfile.UltraLow => 10,
+        LatencyProfile.Safe40ms => 30,
+        _ => 20
+    };
 
     public void StartSender(string? loopbackDeviceId, string transport, string targetHost, ulong btAddr, int sampleRate, int bits, bool matchReceiverMaxRate)
     {
@@ -546,10 +690,10 @@ public sealed class DacItDesktopEngine : IDisposable
 
         new Thread(() => AcceptTcpAudioLoop(renderDeviceId, exclusive, ct)) { IsBackground = true, Name = "dacit-win-rx-tcp" }.Start();
         new Thread(() => AcceptTcpCmdLoop(maxSr, supportedRates, exclusive, devName, ct)) { IsBackground = true, Name = "dacit-win-rx-cmd" }.Start();
-        new Thread(() => AcceptUdpAudioLoop(renderDeviceId, exclusive, ct)) { IsBackground = true, Name = "dacit-win-rx-udp" }.Start();
+        new Thread(() => AcceptUdpPortLoop(Protocol.Port, renderDeviceId, exclusive, isMicPort: false, ct)) { IsBackground = true, Name = "dacit-win-rx-udp" }.Start();
         new Thread(() => AcceptBtSppLoop(renderDeviceId, exclusive, ct)) { IsBackground = true, Name = "dacit-win-rx-bt" }.Start();
 
-        Log?.Invoke($"PC Receiver started (max {maxSr} Hz, {(exclusive ? "WASAPI Exclusive" : "WASAPI Shared")}, Output: {devName})");
+        Log?.Invoke($"PC Receiver started (max {maxSr} Hz, {(exclusive ? "WASAPI Exclusive" : "WASAPI Shared")}, buf={RenderBufferMs()}ms, Output: {devName})");
     }
 
     public void StopReceiver()
@@ -563,11 +707,35 @@ public sealed class DacItDesktopEngine : IDisposable
         ReceiverStopped?.Invoke();
     }
 
+    public void StartMicReceiver(string? micRenderDeviceId)
+    {
+        StopMicReceiver();
+        _micCts = new CancellationTokenSource();
+        var ct = _micCts.Token;
+        IsMicReceiving = true;
+
+        string devName = WasapiEngine.ListRenderEndpoints().FirstOrDefault(e => e.Id == micRenderDeviceId)?.FriendlyName ?? "Default Output";
+        new Thread(() => AcceptMicTcpLoop(micRenderDeviceId, ct)) { IsBackground = true, Name = "dacit-win-mic-tcp" }.Start();
+        new Thread(() => AcceptUdpPortLoop(Protocol.MicPort, micRenderDeviceId, exclusive: false, isMicPort: true, ct)) { IsBackground = true, Name = "dacit-win-mic-udp" }.Start();
+        Log?.Invoke($"Mic Receiver listening on TCP/UDP :{Protocol.MicPort} -> {devName}");
+    }
+
+    public void StopMicReceiver()
+    {
+        IsMicReceiving = false;
+        try { _micCts?.Cancel(); } catch { }
+        try { _micTcp?.Stop(); } catch { }
+        try { _micUdp?.Close(); } catch { }
+        MicReceiverStopped?.Invoke();
+    }
+
     public void SendRemoteCommand(byte cmd)
     {
-        foreach (var s in _activeRxCmdReplies)
+        foreach (var kv in _activeRxCmdReplies)
         {
-            try { lock (s) { s.WriteByte(cmd); s.Flush(); } } catch { }
+            var s = kv.Value;
+            try { lock (s) { s.WriteByte(cmd); s.Flush(); } }
+            catch { _activeRxCmdReplies.TryRemove(kv.Key, out _); }
         }
     }
 
@@ -612,8 +780,9 @@ public sealed class DacItDesktopEngine : IDisposable
             }
 
             int enc = bits switch { 16 => Protocol.EncPcm16, 32 => Protocol.EncPcmFloat, _ => Protocol.EncPcm24 };
-            capture = WasapiEngine.OpenLoopbackCapture(capId, effectiveRate);
-            Log?.Invoke($"WASAPI loopback active: capRate={capture.SampleRate} Hz -> stream={effectiveRate} Hz ({bits}-bit)");
+            int loopBufMs = LoopbackBufferMs();
+            capture = WasapiEngine.OpenLoopbackCapture(capId, effectiveRate, loopBufMs);
+            Log?.Invoke($"WASAPI loopback active: capRate={capture.SampleRate} Hz -> stream={effectiveRate} Hz ({bits}-bit, buf={loopBufMs}ms)");
 
             Stream? framedTarget = null;
             int streamId = Random.Shared.Next();
@@ -855,18 +1024,40 @@ public sealed class DacItDesktopEngine : IDisposable
             while (!ct.IsCancellationRequested && IsReceiving)
             {
                 var client = _rxCmdTcp.AcceptTcpClient();
+                int clientId = Interlocked.Increment(ref _nextCmdClientId);
                 new Thread(() =>
                 {
                     try
                     {
                         var ns = client.GetStream();
-                        _activeRxCmdReplies.Add(ns);
+                        _activeRxCmdReplies[clientId] = ns;
                         byte[] capPayload = Encoding.UTF8.GetBytes(Protocol.BuildCapabilitiesJson("Windows", maxSr, rates, exclusive, devName));
                         byte[] capFrame = Protocol.BuildExtFrame(Protocol.ExtCapabilities, capPayload);
                         lock (ns) { ns.Write(capFrame, 0, capFrame.Length); ns.Flush(); }
 
+                        // Periodic ping for live RTT measurement
+                        new Thread(() =>
+                        {
+                            while (!ct.IsCancellationRequested && IsReceiving && client.Connected)
+                            {
+                                Thread.Sleep(2000);
+                                if (!client.Connected) break;
+                                try
+                                {
+                                    var ping = Protocol.BuildPingFrame(System.Diagnostics.Stopwatch.GetTimestamp());
+                                    lock (ns) { ns.Write(ping, 0, ping.Length); ns.Flush(); }
+                                }
+                                catch { break; }
+                            }
+                        }) { IsBackground = true }.Start();
+
                         var parser = new ControlStreamParser(
-                            _ => { },
+                            b =>
+                            {
+                                bool p = _rxMediaPaused;
+                                GsmtcMediaBridge.HandleIncomingCommand(b, ref p);
+                                _rxMediaPaused = p;
+                            },
                             (t, p) =>
                             {
                                 if (t == Protocol.ExtPing)
@@ -874,9 +1065,26 @@ public sealed class DacItDesktopEngine : IDisposable
                                     var pong = Protocol.BuildPongFromPing(p);
                                     if (pong.Length > 0) lock (ns) { ns.Write(pong, 0, pong.Length); ns.Flush(); }
                                 }
+                                else if (t == Protocol.ExtPong)
+                                {
+                                    var sentTs = Protocol.ParsePongSenderNs(p);
+                                    if (sentTs.HasValue)
+                                    {
+                                        double rttMs = (System.Diagnostics.Stopwatch.GetTimestamp() - sentTs.Value) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                                        if (rttMs is >= 0 and <= 5000) _lastRttMs = (float)rttMs;
+                                    }
+                                }
                                 else if (t == Protocol.ExtMeta)
                                 {
                                     NowPlayingChanged?.Invoke(Encoding.UTF8.GetString(p));
+                                }
+                                else if (t == Protocol.ExtCodecConfig)
+                                {
+                                    var cfg = Protocol.ParseCodecConfigPayload(p);
+                                    if (cfg.HasValue)
+                                    {
+                                        Log?.Invoke($"Received CSD-0 codec config via control channel: {CompressedCodecState.CodecName(cfg.Value.Enc)} {cfg.Value.SampleRate}Hz ({cfg.Value.Csd0.Length} B)");
+                                    }
                                 }
                             });
                         byte[] buf = new byte[2048];
@@ -888,50 +1096,203 @@ public sealed class DacItDesktopEngine : IDisposable
                         }
                     }
                     catch { }
-                    finally { client.Dispose(); }
+                    finally
+                    {
+                        _activeRxCmdReplies.TryRemove(clientId, out _);
+                        client.Dispose();
+                    }
                 }) { IsBackground = true }.Start();
             }
         }
         catch { }
     }
 
-    private void AcceptUdpAudioLoop(string? devId, bool exclusive, CancellationToken ct)
+    private void AcceptMicTcpLoop(string? devId, CancellationToken ct)
     {
         try
         {
-            _rxUdp = new UdpClient(Protocol.Port);
-            WasapiRenderer? renderer = null;
-            int activeSr = 0;
-            int activeCh = 0;
-            float[] decodeBuf = new float[4096];
-
-            while (!ct.IsCancellationRequested && IsReceiving)
+            _micTcp = new TcpListener(IPAddress.Any, Protocol.MicPort);
+            _micTcp.Start();
+            while (!ct.IsCancellationRequested && IsMicReceiving)
             {
-                var ep = new IPEndPoint(IPAddress.Any, 0);
-                byte[] pkt = _rxUdp.Receive(ref ep);
-                var hdr = Protocol.ParseUdpHeader(pkt);
-                if (hdr == null) continue;
-                var (_, _, sr, ch, enc) = hdr.Value;
-                if (renderer == null || sr != activeSr || ch != activeCh)
-                {
-                    renderer?.Dispose();
-                    renderer = WasapiEngine.OpenRenderer(devId, sr, ch, exclusive);
-                    activeSr = sr;
-                    activeCh = ch;
-                    Log?.Invoke($"UDP stream active from {ep.Address}: {sr} Hz {ch}ch -> {renderer.SampleRate} Hz");
-                }
-                int count = DecodeToStereoFloat(pkt.AsSpan(Protocol.UdpHeaderSize), enc, ch, decodeBuf);
-                if (count > 0)
-                {
-                    float[] toWrite = renderer.SampleRate != sr
-                        ? ResampleStereoLinear(decodeBuf, count, sr, renderer.SampleRate, out count)
-                        : decodeBuf;
-                    renderer.WriteStereoFloat(toWrite, count, SoftwareGain);
-                }
+                var client = _micTcp.AcceptTcpClient();
+                client.NoDelay = true;
+                new Thread(() => HandleStreamSession(client.GetStream(), devId, exclusive: false, ct, isMicStream: true)) { IsBackground = true }.Start();
             }
-            renderer?.Dispose();
         }
         catch { }
+    }
+
+    private sealed class UdpJitterSession : IDisposable
+    {
+        public readonly string Key;
+        public readonly UdpFragmentReassembler Reassembler = new(timeoutMs: 140);
+        public readonly AdaptiveJitterBuffer JitterBuffer;
+        public readonly WasapiRenderer Renderer;
+        public readonly CompressedCodecState CodecState;
+        public readonly int SampleRate;
+        public readonly int Channels;
+        public readonly int Encoding;
+        public readonly bool IsMic;
+        public readonly object Sync = new();
+        public long LastPacketMs;
+        public volatile bool Closed;
+
+        public UdpJitterSession(string key, int sr, int ch, int enc, bool isMic, WasapiRenderer renderer)
+        {
+            Key = key;
+            SampleRate = sr;
+            Channels = ch;
+            Encoding = enc;
+            IsMic = isMic;
+            Renderer = renderer;
+            JitterBuffer = new AdaptiveJitterBuffer(enc, sr, ch);
+            CodecState = new CompressedCodecState(enc, sr, ch);
+            LastPacketMs = Environment.TickCount64;
+        }
+
+        public void Dispose()
+        {
+            Closed = true;
+            try { Renderer.Dispose(); } catch { }
+        }
+    }
+
+    private void AcceptUdpPortLoop(int port, string? devId, bool exclusive, bool isMicPort, CancellationToken ct)
+    {
+        UdpClient? udp = null;
+        try
+        {
+            udp = new UdpClient(port);
+            if (isMicPort) _micUdp = udp;
+            else _rxUdp = udp;
+
+            var sessions = new ConcurrentDictionary<string, UdpJitterSession>();
+            long lastStatsEmit = 0;
+
+            bool LoopAlive() => !ct.IsCancellationRequested && (isMicPort ? IsMicReceiving : IsReceiving);
+
+            // Background playout pump draining jitter buffers at smooth cadence
+            new Thread(() =>
+            {
+                var decodeBuf = new float[8192];
+                while (LoopAlive())
+                {
+                    long now = Environment.TickCount64;
+                    bool emittedAny = false;
+                    foreach (var kv in sessions)
+                    {
+                        var sess = kv.Value;
+                        if (now - Interlocked.Read(ref sess.LastPacketMs) > 3000)
+                        {
+                            if (sessions.TryRemove(kv.Key, out var dead)) dead.Dispose();
+                            continue;
+                        }
+                        EmittedUdpFrame? emitted;
+                        JitterBufferStats? stats = null;
+                        lock (sess.Sync)
+                        {
+                            sess.Reassembler.EvictExpired(now);
+                            emitted = sess.JitterBuffer.PollNext(now, ActiveLatencyProfile);
+                            if (now - lastStatsEmit >= 350)
+                            {
+                                lastStatsEmit = now;
+                                stats = sess.JitterBuffer.GetStats(ActiveLatencyProfile, sess.Reassembler.DroppedFrames);
+                            }
+                        }
+                        if (emitted.HasValue)
+                        {
+                            emittedAny = true;
+                            var data = emitted.Value.Data;
+                            if (CompressedCodecState.IsCompressed(sess.Encoding))
+                            {
+                                if (!sess.CodecState.WarnedUnsupported)
+                                {
+                                    sess.CodecState.WarnedUnsupported = true;
+                                    Log?.Invoke(sess.CodecState.UnsupportedMessage());
+                                }
+                            }
+                            else
+                            {
+                                int count = DecodeToStereoFloat(data, sess.Encoding, sess.Channels, decodeBuf);
+                                if (count > 0)
+                                {
+                                    float[] toWrite = sess.Renderer.SampleRate != sess.SampleRate
+                                        ? ResampleStereoLinear(decodeBuf, count, sess.SampleRate, sess.Renderer.SampleRate, out count)
+                                        : decodeBuf;
+                                    float gain = sess.IsMic ? (MicMuted ? 0f : MicGain) : SoftwareGain;
+                                    sess.Renderer.WriteStereoFloat(toWrite, count, gain);
+                                }
+                            }
+                        }
+                        if (stats.HasValue && !isMicPort)
+                        {
+                            var s = stats.Value;
+                            string rttText = _lastRttMs > 0 ? $"{_lastRttMs:0.0} ms" : "—";
+                            TelemetryChanged?.Invoke($"RTT {rttText}  |  Jitter {s.JitterMs:0.0} ms  |  Buf {s.TargetBufferMs:0} ms  |  Loss {s.PacketLossPct:0.0}%  |  PLC {s.ConcealedFrames}  |  Reord {s.ReorderedCount}");
+                        }
+                    }
+                    if (!emittedAny) Thread.Sleep(4);
+                }
+                foreach (var kv in sessions) kv.Value.Dispose();
+                sessions.Clear();
+            }) { IsBackground = true, Name = $"dacit-udp-pump-{port}" }.Start();
+
+            while (LoopAlive())
+            {
+                var ep = new IPEndPoint(IPAddress.Any, 0);
+                byte[] pkt = udp.Receive(ref ep);
+                var parsed = Protocol.ParseUdpDatagram(pkt, pkt.Length);
+                if (parsed == null) continue;
+
+                string key = $"{ep.Address}-{parsed.StreamId}";
+                if (!sessions.TryGetValue(key, out var sess))
+                {
+                    foreach (var old in sessions.Keys)
+                    {
+                        if (old.StartsWith($"{ep.Address}-", StringComparison.Ordinal) && sessions.TryRemove(old, out var oldSess))
+                        {
+                            oldSess.Dispose();
+                        }
+                    }
+                    var renderer = WasapiEngine.OpenRenderer(devId, parsed.SampleRate, parsed.Channels, exclusive, bufferDurationMs: RenderBufferMs());
+                    sess = new UdpJitterSession(key, parsed.SampleRate, parsed.Channels, parsed.Encoding, isMicPort, renderer);
+                    if (!sessions.TryAdd(key, sess))
+                    {
+                        sess.Dispose();
+                        sess = sessions[key];
+                    }
+                    else
+                    {
+                        Log?.Invoke($"{(isMicPort ? "Mic " : "")}UDP stream active from {ep.Address}: {parsed.SampleRate} Hz {parsed.Channels}ch {CompressedCodecState.CodecName(parsed.Encoding)} (buf={RenderBufferMs()}ms)");
+                    }
+                }
+
+                long nowMs = Environment.TickCount64;
+                Interlocked.Exchange(ref sess.LastPacketMs, nowMs);
+                lock (sess.Sync)
+                {
+                    var frame = sess.Reassembler.Offer(parsed, nowMs);
+                    if (frame.HasValue)
+                    {
+                        if (frame.Value.IsCodecConfig)
+                        {
+                            var rawCfg = frame.Value.Data;
+                            if (rawCfg.Length > 4) sess.CodecState.UpdateCsd0(rawCfg.AsSpan(4).ToArray());
+                        }
+                        else
+                        {
+                            sess.JitterBuffer.Offer(frame.Value.Seq, frame.Value.Data, nowMs);
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            try { udp?.Close(); } catch { }
+        }
     }
 
     private void AcceptBtSppLoop(string? devId, bool exclusive, CancellationToken ct)
@@ -953,7 +1314,7 @@ public sealed class DacItDesktopEngine : IDisposable
         catch { }
     }
 
-    private void HandleStreamSession(Stream s, string? devId, bool exclusive, CancellationToken ct)
+    private void HandleStreamSession(Stream s, string? devId, bool exclusive, CancellationToken ct, bool isMicStream = false)
     {
         WasapiRenderer? renderer = null;
         try
@@ -963,15 +1324,20 @@ public sealed class DacItDesktopEngine : IDisposable
             var (magic, sr, ch, enc) = Protocol.ParseStreamHeader(hdr16);
             if (magic != Protocol.Magic && magic != Protocol.MagicFramed) return;
 
-            renderer = WasapiEngine.OpenRenderer(devId, sr, ch, exclusive);
-            Log?.Invoke($"Audio stream active: {sr} Hz {ch}ch enc={enc} -> WASAPI {renderer.SampleRate} Hz ({renderer.BitsPerSample}-bit)");
+            var codecState = new CompressedCodecState(enc, sr, ch);
+            renderer = WasapiEngine.OpenRenderer(devId, sr, ch, exclusive, bufferDurationMs: RenderBufferMs());
+            Log?.Invoke($"{(isMicStream ? "Mic " : "")}TCP stream active: {sr} Hz {ch}ch {CompressedCodecState.CodecName(enc)} -> WASAPI {renderer.SampleRate} Hz ({renderer.BitsPerSample}-bit, buf={RenderBufferMs()}ms)");
+            if (CompressedCodecState.IsCompressed(enc))
+            {
+                Log?.Invoke(codecState.UnsupportedMessage());
+            }
 
             float[] fbuf = new float[16384];
             if (magic == Protocol.MagicFramed)
             {
                 byte[] phdr = new byte[5];
                 byte[] payload = new byte[65536];
-                while (!ct.IsCancellationRequested && IsReceiving)
+                while (!ct.IsCancellationRequested && (isMicStream ? IsMicReceiving : IsReceiving))
                 {
                     if (!Protocol.ReadFully(s, phdr, 0, 5)) break;
                     byte ptype = phdr[0];
@@ -979,7 +1345,7 @@ public sealed class DacItDesktopEngine : IDisposable
                     if (plen < 0 || plen > 524_288) break;
                     if (payload.Length < plen) payload = new byte[plen];
                     if (!Protocol.ReadFully(s, payload, 0, plen)) break;
-                    if (ptype == Protocol.PktAudio)
+                    if (ptype == Protocol.PktAudio && !CompressedCodecState.IsCompressed(enc))
                     {
                         int fc = DecodeToStereoFloat(payload.AsSpan(0, plen), enc, ch, fbuf);
                         if (fc > 0)
@@ -987,7 +1353,8 @@ public sealed class DacItDesktopEngine : IDisposable
                             float[] toWrite = renderer.SampleRate != sr
                                 ? ResampleStereoLinear(fbuf, fc, sr, renderer.SampleRate, out fc)
                                 : fbuf;
-                            renderer.WriteStereoFloat(toWrite, fc, SoftwareGain);
+                            float gain = isMicStream ? (MicMuted ? 0f : MicGain) : SoftwareGain;
+                            renderer.WriteStereoFloat(toWrite, fc, gain);
                         }
                     }
                 }
@@ -998,10 +1365,11 @@ public sealed class DacItDesktopEngine : IDisposable
                 int readChunk = Math.Max(frameBytes * 256, 4096);
                 readChunk -= readChunk % frameBytes;
                 byte[] raw = new byte[readChunk];
-                while (!ct.IsCancellationRequested && IsReceiving)
+                while (!ct.IsCancellationRequested && (isMicStream ? IsMicReceiving : IsReceiving))
                 {
                     int n = s.Read(raw, 0, raw.Length);
                     if (n <= 0) break;
+                    if (CompressedCodecState.IsCompressed(enc)) continue;
                     int aligned = n - (n % frameBytes);
                     if (aligned <= 0) continue;
                     int fc = DecodeToStereoFloat(raw.AsSpan(0, aligned), enc, ch, fbuf);
@@ -1010,14 +1378,15 @@ public sealed class DacItDesktopEngine : IDisposable
                         float[] toWrite = renderer.SampleRate != sr
                             ? ResampleStereoLinear(fbuf, fc, sr, renderer.SampleRate, out fc)
                             : fbuf;
-                        renderer.WriteStereoFloat(toWrite, fc, SoftwareGain);
+                        float gain = isMicStream ? (MicMuted ? 0f : MicGain) : SoftwareGain;
+                        renderer.WriteStereoFloat(toWrite, fc, gain);
                     }
                 }
             }
         }
         catch (Exception ex)
         {
-            if (IsReceiving) Log?.Invoke($"RX session closed: {ex.Message}");
+            if (IsReceiving || IsMicReceiving) Log?.Invoke($"{(isMicStream ? "Mic " : "")}RX session closed: {ex.Message}");
         }
         finally
         {
@@ -1146,6 +1515,7 @@ public sealed class DacItDesktopEngine : IDisposable
     {
         StopSender();
         StopReceiver();
+        StopMicReceiver();
         Discovery.Dispose();
     }
 

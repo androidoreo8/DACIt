@@ -14,7 +14,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
-import java.util.TreeMap
+import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -22,22 +22,21 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.random.Random
 
-/**
- * UDP datagram header (18 bytes):
- * [0..3]  MAGIC_UDP (0x44414333)
- * [4..7]  streamId
- * [8..11] seq
- * [12..15] sampleRate
- * [16]    channels
- * [17]    wireEncoding
- */
-private const val UDP_HDR_SIZE = 18
 private const val UDP_MAX_PCM_PAYLOAD = 1344
+private const val CONFIG_RESEND_FRAMES = 25
+private const val CONFIG_RESEND_MS = 2000L
 
+/**
+ * UDP audio sender supporting:
+ * - Legacy unfragmented 18-byte MAGIC_UDP datagrams for raw PCM / DoP
+ * - Extended 26-byte MAGIC_UDP_FRAG datagrams for fragmented Opus/AAC/FLAC frames
+ * - Automatic CSD-0 caching, periodic UDP re-transmission, and TCP control-channel mirroring
+ */
 class UdpAudioOutputStream(
     private val host: InetAddress,
     private val port: Int,
-    private val network: Network? = null
+    private val network: Network? = null,
+    private val onCodecConfig: ((CodecConfigPayload) -> Unit)? = null
 ) : OutputStream() {
     private val socket = DatagramSocket().also { sock ->
         try { network?.bindSocket(sock) } catch (_: Throwable) {}
@@ -49,6 +48,10 @@ class UdpAudioOutputStream(
     private var ch = 2
     private var enc = ENC_PCM_16
     private val sendLock = Any()
+
+    private var cachedCsdFrame: ByteArray? = null
+    private var framesSinceConfig = 0
+    private var lastConfigSentMs = 0L
 
     override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
 
@@ -78,37 +81,60 @@ class UdpAudioOutputStream(
                 var pos = 0
                 while (pos < len) {
                     val take = minOf(chunkMax, len - pos)
-                    sendPacket(b, off + pos, take)
+                    val pkt = UdpWireCodec.buildLegacyPacket(streamId, seq++, rate, ch, enc, b, off + pos, take)
+                    socket.send(DatagramPacket(pkt, pkt.size, host, port))
                     pos += take
                 }
             } else {
-                // Compressed frames arrive as discrete [len:4][payload] buffers; split only if huge
-                val chunkMax = 1400
-                if (len <= chunkMax) {
-                    sendPacket(b, off, len)
-                } else {
-                    var pos = 0
-                    while (pos < len) {
-                        val take = minOf(chunkMax, len - pos)
-                        sendPacket(b, off + pos, take)
-                        pos += take
+                // Compressed frames arrive as discrete [len:4][payload] buffers where len < 0 signals CSD-0
+                val isConfigFrame = if (len >= 4) {
+                    val frameLen = ByteBuffer.wrap(b, off, 4).order(ByteOrder.BIG_ENDIAN).int
+                    frameLen < 0
+                } else false
+
+                val now = System.currentTimeMillis()
+                if (isConfigFrame) {
+                    val rawFrame = b.copyOfRange(off, off + len)
+                    cachedCsdFrame = rawFrame
+                    lastConfigSentMs = now
+                    framesSinceConfig = 0
+                    val csdBytes = if (rawFrame.size > 4) rawFrame.copyOfRange(4, rawFrame.size) else ByteArray(0)
+                    runCatching {
+                        onCodecConfig?.invoke(CodecConfigPayload(enc, rate, ch, csdBytes))
                     }
+                    sendExtendedFrame(rawFrame, UDP_FLAG_CODEC_CONFIG)
+                    return
                 }
+
+                // Periodically re-transmit CSD-0 so late-joining or lossy UDP receivers recover automatically
+                val csd = cachedCsdFrame
+                if (csd != null && (framesSinceConfig >= CONFIG_RESEND_FRAMES || now - lastConfigSentMs >= CONFIG_RESEND_MS)) {
+                    framesSinceConfig = 0
+                    lastConfigSentMs = now
+                    sendExtendedFrame(csd, UDP_FLAG_CODEC_CONFIG)
+                }
+
+                val frameBytes = b.copyOfRange(off, off + len)
+                sendExtendedFrame(frameBytes, 0)
+                framesSinceConfig++
             }
         }
     }
 
-    private fun sendPacket(b: ByteArray, off: Int, len: Int) {
-        val pkt = ByteArray(UDP_HDR_SIZE + len)
-        val bb = ByteBuffer.wrap(pkt)
-        bb.putInt(MAGIC_UDP)
-        bb.putInt(streamId)
-        bb.putInt(seq++)
-        bb.putInt(rate)
-        bb.put(ch.toByte())
-        bb.put(enc.toByte())
-        System.arraycopy(b, off, pkt, UDP_HDR_SIZE, len)
-        socket.send(DatagramPacket(pkt, pkt.size, host, port))
+    private fun sendExtendedFrame(frameBytes: ByteArray, flags: Int) {
+        val pkts = UdpWireCodec.buildFragPackets(
+            streamId = streamId,
+            frameSeq = seq++,
+            sampleRate = rate,
+            channels = ch,
+            encoding = enc,
+            flags = flags,
+            framePayload = frameBytes,
+            maxFragPayload = UdpWireCodec.MAX_FRAG_PAYLOAD
+        )
+        for (pkt in pkts) {
+            socket.send(DatagramPacket(pkt, pkt.size, host, port))
+        }
     }
 
     override fun close() {
@@ -118,12 +144,22 @@ class UdpAudioOutputStream(
 
 class UdpAudioReceiver(
     private val ctx: Context,
+    private val listenPort: Int = PORT,
     private val isRunning: () -> Boolean,
     private val onSession: (id: String, label: String, dis: DataInputStream, closable: Closeable) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var socket: DatagramSocket? = null
     private val sessions = ConcurrentHashMap<String, UdpSession>()
+    @Volatile private var externalCsd: CodecConfigPayload? = null
+
+    /** Injects a codec config received reliably over TCP control channel (EXT_CODEC_CONFIG). */
+    fun injectExternalCodecConfig(cfg: CodecConfigPayload) {
+        externalCsd = cfg
+        for (s in sessions.values) {
+            s.injectCodecConfig(cfg)
+        }
+    }
 
     private inner class UdpSession(
         val key: String,
@@ -132,19 +168,16 @@ class UdpAudioReceiver(
         val ch: Int,
         val enc: Int
     ) : Closeable {
-        val reorderMap = TreeMap<Int, ByteArray>()
+        val reassembler = UdpFragmentReassembler(timeoutMs = 140L)
+        val jitterBuffer = AdaptiveJitterBuffer(enc, rate, ch, maxQueueFrames = 96)
         val lock = Object()
         val queue = ArrayBlockingQueue<ByteArray>(96)
         val queuedBytes = AtomicInteger(0)
         val closed = AtomicBoolean(false)
         val eofSentinel = ByteArray(0)
-        var nextExpectedSeq = 0
-        var initializedSeq = false
-        var lastPacketMs = System.currentTimeMillis()
-        var lastGoodFrame: ByteArray? = null
-        var receivedCount = 0L
-        var lostCount = 0L
-        var consecutiveLosses = 0
+        @Volatile var lastPacketMs = System.currentTimeMillis()
+        @Volatile private var cachedCsdFrame: ByteArray? = null
+        @Volatile private var csdInjected = false
 
         val audioStream = object : InputStream() {
             private var cur: ByteArray? = null
@@ -197,96 +230,108 @@ class UdpAudioReceiver(
                 .putInt(enc)
                 .array()
             enqueueAudio(hdr)
-            thread(name = "udp-plc-$key", isDaemon = true) { pumpReorderLoop() }
+            externalCsd?.let { cfg ->
+                if (cfg.encodingCode == enc && cfg.csd0.isNotEmpty()) {
+                    injectCodecConfig(cfg)
+                }
+            }
+            thread(name = "udp-jb-$key", isDaemon = true) { pumpReorderLoop() }
         }
 
-        fun offerPacket(seq: Int, payload: ByteArray) {
+        fun injectCodecConfig(cfg: CodecConfigPayload) {
+            if (cfg.encodingCode != enc || cfg.csd0.isEmpty()) return
+            val frame = ByteArray(4 + cfg.csd0.size)
+            ByteBuffer.wrap(frame, 0, 4).order(ByteOrder.BIG_ENDIAN).putInt(-cfg.csd0.size)
+            System.arraycopy(cfg.csd0, 0, frame, 4, cfg.csd0.size)
             synchronized(lock) {
-                lastPacketMs = System.currentTimeMillis()
-                if (!initializedSeq) {
-                    initializedSeq = true
-                    nextExpectedSeq = seq
+                cachedCsdFrame = frame
+                if (!csdInjected) {
+                    csdInjected = true
+                    enqueueAudio(frame)
                 }
-                if (seq < nextExpectedSeq) return
-                reorderMap[seq] = payload
-                while (reorderMap.size > 48) {
-                    reorderMap.pollFirstEntry()
+            }
+        }
+
+        fun offerDatagram(parsed: UdpWireCodec.ParsedDatagram) {
+            val now = System.currentTimeMillis()
+            synchronized(lock) {
+                lastPacketMs = now
+                val frame = reassembler.offer(parsed, now) ?: return
+                if (frame.isCodecConfig) {
+                    cachedCsdFrame = frame.data
+                    if (!csdInjected) {
+                        csdInjected = true
+                        enqueueAudio(frame.data)
+                    }
+                    lock.notifyAll()
+                    return
                 }
+                if (!csdInjected) {
+                    val csd = cachedCsdFrame
+                    if (csd != null) {
+                        csdInjected = true
+                        enqueueAudio(csd)
+                    }
+                }
+                jitterBuffer.offer(frame.seq, frame.data, now)
                 lock.notifyAll()
             }
         }
 
         private fun pumpReorderLoop() {
-            var gapWaitStartMs = 0L
+            var lastStatsMs = 0L
             while (!closed.get() && isRunning()) {
                 val now = System.currentTimeMillis()
-                var chunkToEmit: ByteArray? = null
+                var emitted: EmittedFrame? = null
+                var statsSnapshot: JitterBufferStats? = null
+                var fragDrops = 0L
                 synchronized(lock) {
                     if (now - lastPacketMs > 3000L) {
                         close()
                         return
                     }
-                    val exact = reorderMap.remove(nextExpectedSeq)
-                    if (exact != null) {
-                        nextExpectedSeq++
-                        gapWaitStartMs = 0L
-                        consecutiveLosses = 0
-                        receivedCount++
-                        lastGoodFrame = exact
-                        chunkToEmit = exact
-                    } else if (reorderMap.isNotEmpty()) {
-                        val earliest = reorderMap.firstKey()
-                        if (earliest > nextExpectedSeq) {
-                            if (gapWaitStartMs == 0L) {
-                                gapWaitStartMs = now
-                            }
-                            if (now - gapWaitStartMs >= 18L || reorderMap.size >= 4) {
-                                lostCount++
-                                consecutiveLosses++
-                                nextExpectedSeq++
-                                gapWaitStartMs = 0L
-                                chunkToEmit = concealPacketLoss()
-                            } else {
-                                lock.wait(6L)
-                            }
-                        } else {
-                            reorderMap.remove(earliest)
-                        }
-                    } else {
-                        lock.wait(25L)
+                    reassembler.evictExpired(now)
+                    emitted = jitterBuffer.pollNext(now, Bus.bufferMode, Bus.customBufferMs)
+                    if (emitted == null) {
+                        val waitMs = if (jitterBuffer.bufferedFrameCount() > 0) 4L else 18L
+                        lock.wait(waitMs)
+                    }
+                    if (now - lastStatsMs >= 250L) {
+                        lastStatsMs = now
+                        statsSnapshot = jitterBuffer.stats(Bus.bufferMode, Bus.customBufferMs)
+                        fragDrops = reassembler.droppedFrames
                     }
                 }
-                if (chunkToEmit != null) {
-                    enqueueAudio(chunkToEmit!!)
-                    publishLossStats()
+                if (emitted != null) {
+                    enqueueAudio(emitted!!.data)
+                }
+                if (statsSnapshot != null) {
+                    publishStats(statsSnapshot!!, fragDrops)
                 }
             }
             close()
         }
 
-        private fun concealPacketLoss(): ByteArray? {
-            if (enc != ENC_PCM_16 && enc != ENC_PCM_24 && enc != ENC_PCM_FLOAT) {
-                return null
-            }
-            val prev = lastGoodFrame ?: return null
-            if (consecutiveLosses > 6) {
-                return ByteArray(prev.size)
-            }
-            val decay = when (consecutiveLosses) {
-                1 -> 0.65f
-                2 -> 0.40f
-                3 -> 0.22f
-                else -> 0.10f
-            }
-            return attenuatePcmBytes(prev, enc, decay)
-        }
-
-        private fun publishLossStats() {
-            val total = receivedCount + lostCount
-            if (total > 0 && total % 25L == 0L) {
-                val pct = (lostCount.toFloat() * 100f) / total.toFloat()
-                TelemetryStore.updateRx(packetLossPct = pct)
-                mainHandler.post { Bus.rxPacketLossPct = pct }
+        private fun publishStats(s: JitterBufferStats, fragDrops: Long) {
+            val targetInt = s.targetBufferMs.toInt()
+            val reordInt = s.reorderedCount.toInt()
+            val plcInt = s.concealedFrames.toInt()
+            val fragInt = fragDrops.toInt()
+            TelemetryStore.updateRx(
+                packetLossPct = s.packetLossPct,
+                jitterMs = s.jitterMs,
+                targetBufferMs = targetInt,
+                reorderedCount = reordInt,
+                concealedFrames = plcInt,
+                fragDropCount = fragInt
+            )
+            mainHandler.post {
+                Bus.rxPacketLossPct = s.packetLossPct
+                Bus.rxJitterMs = s.jitterMs
+                Bus.rxTargetBufferMs = targetInt
+                Bus.rxReorderedCount = reordInt
+                Bus.rxConcealedFrames = plcInt
+                Bus.rxFragDropCount = fragInt
             }
         }
 
@@ -302,11 +347,29 @@ class UdpAudioReceiver(
         override fun close() {
             if (closed.compareAndSet(false, true)) {
                 sessions.remove(key)
-                synchronized(lock) { lock.notifyAll() }
+                synchronized(lock) {
+                    reassembler.clear()
+                    jitterBuffer.clear()
+                    lock.notifyAll()
+                }
                 queue.offer(eofSentinel)
                 if (sessions.isEmpty()) {
-                    TelemetryStore.updateRx(packetLossPct = 0f)
-                    mainHandler.post { Bus.rxPacketLossPct = 0f }
+                    TelemetryStore.updateRx(
+                        packetLossPct = 0f,
+                        jitterMs = 0f,
+                        targetBufferMs = 0,
+                        reorderedCount = 0,
+                        concealedFrames = 0,
+                        fragDropCount = 0
+                    )
+                    mainHandler.post {
+                        Bus.rxPacketLossPct = 0f
+                        Bus.rxJitterMs = 0f
+                        Bus.rxTargetBufferMs = 0
+                        Bus.rxReorderedCount = 0
+                        Bus.rxConcealedFrames = 0
+                        Bus.rxFragDropCount = 0
+                    }
                 }
             }
         }
@@ -320,7 +383,7 @@ class UdpAudioReceiver(
             try {
                 bound = DatagramSocket(null).apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(PORT))
+                    bind(InetSocketAddress(listenPort))
                     soTimeout = 1000
                 }
             } catch (_: Exception) {
@@ -339,27 +402,19 @@ class UdpAudioReceiver(
                 } catch (_: SocketTimeoutException) {
                     continue
                 }
-                if (pkt.length <= UDP_HDR_SIZE) continue
-                val bb = ByteBuffer.wrap(pkt.data, 0, UDP_HDR_SIZE)
-                if (bb.int != MAGIC_UDP) continue
-                val streamId = bb.int
-                val seq = bb.int
-                val rate = bb.int.coerceIn(8000, 768000)
-                val ch = bb.get().toInt().coerceIn(1, 2)
-                val enc = bb.get().toInt()
+                val parsed = UdpWireCodec.parseDatagram(pkt.data, pkt.length) ?: continue
                 val host = pkt.address.hostAddress ?: "UDP"
-                val key = "udp-$host-$streamId"
-                val payload = pkt.data.copyOfRange(UDP_HDR_SIZE, pkt.length)
+                val key = "udp-$listenPort-$host-${parsed.streamId}"
 
                 var session = sessions[key]
                 if (session == null) {
-                    val hostPrefix = "udp-$host-"
+                    val hostPrefix = "udp-$listenPort-$host-"
                     for ((oldKey, oldSession) in sessions) {
                         if (oldKey != key && oldKey.startsWith(hostPrefix)) {
                             oldSession.close()
                         }
                     }
-                    session = UdpSession(key, "$host (UDP)", rate, ch, enc)
+                    session = UdpSession(key, "$host (UDP)", parsed.sampleRate, parsed.channels, parsed.encoding)
                     val prev = sessions.putIfAbsent(key, session)
                     if (prev != null) {
                         session.close()
@@ -377,7 +432,7 @@ class UdpAudioReceiver(
                         }
                     }
                 }
-                session.offerPacket(seq, payload)
+                session.offerDatagram(parsed)
             }
         } catch (_: Exception) {
         } finally {
@@ -392,45 +447,21 @@ class UdpAudioReceiver(
         sessions.clear()
         try { socket?.close() } catch (_: Throwable) {}
         socket = null
-        TelemetryStore.updateRx(packetLossPct = 0f)
-        mainHandler.post { Bus.rxPacketLossPct = 0f }
-    }
-}
-
-private fun attenuatePcmBytes(src: ByteArray, enc: Int, gain: Float): ByteArray {
-    val out = ByteArray(src.size)
-    when (enc) {
-        ENC_PCM_16 -> {
-            var i = 0
-            while (i + 1 < src.size) {
-                val s = ((src[i + 1].toInt() shl 8) or (src[i].toInt() and 0xFF)).toShort().toInt()
-                val v = (s * gain).toInt().coerceIn(-32768, 32767)
-                out[i] = (v and 0xFF).toByte()
-                out[i + 1] = ((v shr 8) and 0xFF).toByte()
-                i += 2
-            }
-        }
-        ENC_PCM_24 -> {
-            var i = 0
-            while (i + 2 < src.size) {
-                val s24 = (src[i + 2].toInt() shl 16) or
-                    ((src[i + 1].toInt() and 0xFF) shl 8) or
-                    (src[i].toInt() and 0xFF)
-                val v = (s24 * gain).toInt().coerceIn(-8388608, 8388607)
-                out[i] = (v and 0xFF).toByte()
-                out[i + 1] = ((v shr 8) and 0xFF).toByte()
-                out[i + 2] = ((v shr 16) and 0xFF).toByte()
-                i += 3
-            }
-        }
-        ENC_PCM_FLOAT -> {
-            val inBb = ByteBuffer.wrap(src).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-            val outBb = ByteBuffer.wrap(out).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-            val count = src.size / 4
-            repeat(count) {
-                outBb.putFloat(inBb.getFloat() * gain)
-            }
+        TelemetryStore.updateRx(
+            packetLossPct = 0f,
+            jitterMs = 0f,
+            targetBufferMs = 0,
+            reorderedCount = 0,
+            concealedFrames = 0,
+            fragDropCount = 0
+        )
+        mainHandler.post {
+            Bus.rxPacketLossPct = 0f
+            Bus.rxJitterMs = 0f
+            Bus.rxTargetBufferMs = 0
+            Bus.rxReorderedCount = 0
+            Bus.rxConcealedFrames = 0
+            Bus.rxFragDropCount = 0
         }
     }
-    return out
 }

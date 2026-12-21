@@ -14,6 +14,31 @@ const val EXT_SIGNAL_PATH = 0x06
 const val EXT_CAPABILITIES = 0x07
 const val EXT_RATE_NEGOTIATE = 0x08
 const val EXT_CLOCK_SYNC = 0x09
+const val EXT_CODEC_CONFIG = 0x0A
+
+data class CodecConfigPayload(
+    val encodingCode: Int,
+    val sampleRateHz: Int,
+    val channels: Int,
+    val csd0: ByteArray
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is CodecConfigPayload) return false
+        return encodingCode == other.encodingCode &&
+            sampleRateHz == other.sampleRateHz &&
+            channels == other.channels &&
+            csd0.contentEquals(other.csd0)
+    }
+
+    override fun hashCode(): Int {
+        var result = encodingCode
+        result = 31 * result + sampleRateHz
+        result = 31 * result + channels
+        result = 31 * result + csd0.contentHashCode()
+        return result
+    }
+}
 
 data class ParsedMetaPayload(
     val title: String,
@@ -262,6 +287,29 @@ object ControlEnvelope {
             nominalRateHz = o.optInt("sr", 48000)
         )
     }.getOrNull()
+
+    fun encodeCodecConfig(cfg: CodecConfigPayload): ByteArray {
+        val payload = ByteArray(10 + cfg.csd0.size)
+        val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+        bb.put(cfg.encodingCode.toByte())
+        bb.put(cfg.channels.toByte())
+        bb.putInt(cfg.sampleRateHz)
+        bb.putInt(cfg.csd0.size)
+        bb.put(cfg.csd0)
+        return buildFrame(EXT_CODEC_CONFIG, payload)
+    }
+
+    fun decodeCodecConfig(payload: ByteArray): CodecConfigPayload? {
+        if (payload.size < 10) return null
+        val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+        val enc = bb.get().toInt() and 0xFF
+        val ch = (bb.get().toInt() and 0xFF).coerceIn(1, 2)
+        val sr = bb.int.coerceIn(8000, 768000)
+        val csdLen = bb.int
+        if (csdLen < 0 || 10 + csdLen > payload.size) return null
+        val csd = payload.copyOfRange(10, 10 + csdLen)
+        return CodecConfigPayload(enc, sr, ch, csd)
+    }
 }
 
 /**

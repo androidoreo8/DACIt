@@ -594,6 +594,11 @@ fun RxAudioTelemetryCard(title: String = "Audio stream") {
         bitPerfectReason = snap.bitPerfectReason,
         bufferMs = snap.bufferMs,
         underrunCount = snap.underrunCount,
+        jitterMs = snap.jitterMs,
+        targetBufferMs = snap.targetBufferMs,
+        rttMs = snap.rttMs,
+        reorderedCount = snap.reorderedCount,
+        concealedFrames = snap.concealedFrames,
         isTx = false
     )
 }
@@ -629,9 +634,14 @@ fun AudioInfoCard(
     bitPerfectReason: String = "",
     bufferMs: Int = 0,
     underrunCount: Int = 0,
+    jitterMs: Float = 0f,
+    targetBufferMs: Int = 0,
+    rttMs: Float = 0f,
+    reorderedCount: Int = 0,
+    concealedFrames: Int = 0,
     isTx: Boolean = false
 ) = DacCard {
-    val hasActive = info.isNotBlank() || kbps > 0 || (packetLossPct != null && packetLossPct > 0f)
+    val hasActive = info.isNotBlank() || kbps > 0 || (packetLossPct != null && packetLossPct > 0f) || jitterMs > 0f || rttMs > 0f
     val hasWave = waveform != null && waveform.any { it > 0.005f }
     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -712,6 +722,45 @@ fun AudioInfoCard(
                             "Loss ${"%.1f".format(packetLossPct)}%",
                             style = MonoMetricStyle,
                             color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                if (rttMs > 0f) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh
+                    ) {
+                        Text(
+                            "RTT ${"%.1f".format(rttMs)} ms",
+                            style = MonoMetricStyle,
+                            color = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                if (jitterMs > 0f || targetBufferMs > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh
+                    ) {
+                        Text(
+                            "Jitter ${"%.1f".format(jitterMs)} ms · Target $targetBufferMs ms",
+                            style = MonoMetricStyle,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                if (reorderedCount > 0 || concealedFrames > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer
+                    ) {
+                        Text(
+                            "Reord $reorderedCount · PLC $concealedFrames",
+                            style = MonoMetricStyle,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                         )
                     }

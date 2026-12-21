@@ -701,6 +701,7 @@ class MainActivity : ComponentActivity() {
     }
 
     fun resolvedNetworkTargets(): List<String> {
+        if (Bus.adbTunnelEnabled) return listOf("127.0.0.1")
         val set = LinkedHashSet<String>()
         if (Bus.transport == Transport.DIRECT) {
             val p2pIp = Bus.p2pGroupIp.trim().ifBlank { Bus.directHost.trim() }
@@ -710,6 +711,76 @@ class MainActivity : ComponentActivity() {
         val typed = Bus.target.trim()
         if (set.isEmpty() && typed.isNotBlank()) set.add(typed)
         return set.toList()
+    }
+
+    fun toggleAdbTunnel() {
+        val next = !Bus.adbTunnelEnabled
+        Bus.adbTunnelEnabled = next
+        if (next) {
+            Bus.transport = Transport.NETWORK
+            Bus.target = "127.0.0.1"
+            Bus.micTargetHost = "127.0.0.1"
+            Bus.useUdpWireless = false
+            Bus.micUseUdp = false
+            Bus.selectedTargets.clear()
+            Bus.selectedTargets.add("127.0.0.1")
+        } else if (Bus.target == "127.0.0.1") {
+            Bus.target = ""
+            Bus.selectedTargets.remove("127.0.0.1")
+        }
+        Prefs.scheduleSave(this)
+    }
+
+    fun toggleMicUplink(hostOverride: String = "") {
+        if (Bus.micUplinkOn) {
+            MicUplinkService.stop(this)
+            Bus.duplexActive = false
+            return
+        }
+        if (!hasAudioPermission(this)) {
+            refreshPermissionState(this)
+            Bus.micStatus = "Microphone permission required"
+            requestMissingPermissions()
+            return
+        }
+        val host = hostOverride.trim()
+            .ifBlank { if (Bus.adbTunnelEnabled) "127.0.0.1" else "" }
+            .ifBlank { Bus.micTargetHost.trim() }
+            .ifBlank { Bus.target.trim() }
+            .ifBlank { Bus.savedReceivers.firstOrNull()?.host.orEmpty() }
+        if (host.isBlank()) {
+            Bus.micStatus = "Enter PC IP address or enable ADB Tunnel"
+            return
+        }
+        MicUplinkService.start(this, host)
+    }
+
+    fun toggleDuplexRelay(hostOverride: String = "") {
+        if (Bus.duplexActive || (Bus.rxOn && Bus.micUplinkOn)) {
+            MicUplinkService.stop(this)
+            if (Bus.rxOn) toggleReceiver()
+            Bus.duplexActive = false
+            return
+        }
+        if (!hasAudioPermission(this)) {
+            refreshPermissionState(this)
+            Bus.micStatus = "Grant Microphone permission for two-way relay"
+            requestMissingPermissions()
+            return
+        }
+        val host = hostOverride.trim()
+            .ifBlank { if (Bus.adbTunnelEnabled) "127.0.0.1" else "" }
+            .ifBlank { Bus.micTargetHost.trim() }
+            .ifBlank { Bus.target.trim() }
+            .ifBlank { Bus.savedReceivers.firstOrNull()?.host.orEmpty() }
+        if (host.isBlank()) {
+            Bus.micStatus = "Enter PC IP address or enable ADB Tunnel"
+            return
+        }
+        Bus.micUsePort7348 = true
+        if (!Bus.rxOn) toggleReceiver()
+        MicUplinkService.start(this, host, MIC_PORT)
+        Bus.duplexActive = true
     }
 
     private fun launchProjection() =
@@ -842,6 +913,7 @@ class MainActivity : ComponentActivity() {
         LocalPlayerEngine.stopStandalonePlayback()
         val isLocal = mode == StreamSourceMode.LocalPlayer && DacItEngine.externalPcmSource == null
         val isBridge = mode == StreamSourceMode.UsbPcBridge
+        val isMic = mode == StreamSourceMode.Microphone
         if (isLocal && LocalPlayerEngine.queue.isEmpty()) {
             Toast.makeText(this, "Add audio files in the Player tab first", Toast.LENGTH_SHORT).show()
             onTabSelected(2)
@@ -849,7 +921,7 @@ class MainActivity : ComponentActivity() {
         }
         if (!isLocal && !isBridge && !hasAudioPermission(this)) {
             refreshPermissionState(this)
-            Bus.txStatus = "Audio capture permission required"
+            Bus.txStatus = if (isMic) "Microphone permission required" else "Audio capture permission required"
             requestMissingPermissions()
             return
         }
@@ -862,6 +934,9 @@ class MainActivity : ComponentActivity() {
                         bridgeIntent.putExtra("usb_acc", it)
                     }
                     startForegroundService(bridgeIntent)
+                }
+                isMic -> {
+                    startForegroundService(buildSenderIntent(StreamSourceMode.Microphone))
                 }
                 isLocal || DacItEngine.externalPcmSource != null -> {
                     startForegroundService(buildSenderIntent(StreamSourceMode.LocalPlayer))
@@ -940,7 +1015,11 @@ fun App(act: MainActivity) {
                 Bus.rxCrossfeedPct, Bus.rxDspVersion, Bus.rxAutoDacProfile, Bus.pinnedTilePresetId,
                 Bus.rxIdleStopMinutes, Bus.localPlayerAutoRate, Bus.localPlayerFixedFallback,
                 Bus.localPlayerReplayGainMode, Bus.localPlayerReplayGainPreampDb,
-                Bus.localOutputTarget, Bus.mdnsEnabled, Bus.libraryFolderUris.size
+                Bus.localOutputTarget, Bus.mdnsEnabled, Bus.libraryFolderUris.size,
+                Bus.micGainPct, Bus.micMono, Bus.micNoiseSuppress, Bus.micAgc,
+                Bus.micEchoCancel, Bus.micUseVoiceSource, Bus.micUsePort7348,
+                Bus.micCodec, Bus.micBitrate, Bus.micUseUdp, Bus.micTargetHost,
+                Bus.adbTunnelEnabled
             )
         }.drop(1).collect {
             Prefs.scheduleSave(act)

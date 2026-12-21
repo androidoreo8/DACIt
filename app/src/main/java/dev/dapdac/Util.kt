@@ -23,9 +23,13 @@ import java.util.concurrent.ConcurrentHashMap
 const val PORT = 7345
 const val DISCO_PORT = 7346
 const val CMD_PORT = 7347
+const val MIC_PORT = 7348
 const val MAGIC = 0x44414331
 const val MAGIC_FRAMED = 0x44414332
 const val MAGIC_UDP = 0x44414333
+const val MAGIC_UDP_FRAG = 0x44414334
+const val UDP_FLAG_CODEC_CONFIG = 0x01
+const val UDP_FLAG_KEYFRAME = 0x02
 const val PKT_AUDIO = 1
 const val PKT_CMD = 2
 
@@ -76,7 +80,7 @@ enum class MuteMode { SessionAndMinVol, SessionOnly, StrictZeroSessionOnly, Stri
 enum class BufferMode { Auto, UltraLow, Custom }
 enum class SeekProtocol { Auto, SeekTo, TransportFF, MediaKey }
 enum class EqMode { GEQ_32, PEQ }
-enum class StreamSourceMode { SystemAudio, LocalPlayer, UsbPcBridge }
+enum class StreamSourceMode { SystemAudio, LocalPlayer, UsbPcBridge, Microphone }
 enum class RepeatMode { Off, All, One }
 enum class VolumeControlMode { AUTO, HARDWARE, SOFTWARE }
 enum class ReplayGainMode { Off, Track, Album, Smart }
@@ -219,6 +223,12 @@ object Bus {
     var txKbps by mutableIntStateOf(0)
     var rxKbps by mutableIntStateOf(0)
     var rxPacketLossPct by mutableFloatStateOf(0f)
+    var rxJitterMs by mutableFloatStateOf(0f)
+    var rxTargetBufferMs by mutableIntStateOf(0)
+    var rxRttMs by mutableFloatStateOf(0f)
+    var rxReorderedCount by mutableIntStateOf(0)
+    var rxConcealedFrames by mutableIntStateOf(0)
+    var rxFragDropCount by mutableIntStateOf(0)
     var txWaveform by mutableStateOf(FloatArray(32))
     var rxWaveform by mutableStateOf(FloatArray(32))
 
@@ -310,6 +320,24 @@ object Bus {
     var libraryTrackCount by mutableIntStateOf(0)
     var usbPcBridgeConnected by mutableStateOf(false)
     var usbPcBridgeStatus by mutableStateOf("")
+
+    // Microphone uplink & AudioRelay/RustyRelay-style Duplex + ADB USB Tunnel state
+    var micUplinkOn by mutableStateOf(false)
+    var micMuted by mutableStateOf(false)
+    var micStatus by mutableStateOf("Off")
+    var micGainPct by mutableIntStateOf(100)
+    var micMono by mutableStateOf(true)
+    var micNoiseSuppress by mutableStateOf(true)
+    var micAgc by mutableStateOf(true)
+    var micEchoCancel by mutableStateOf(true)
+    var micUseVoiceSource by mutableStateOf(true)
+    var micUsePort7348 by mutableStateOf(true)
+    var micCodec by mutableStateOf(CodecMode.OPUS)
+    var micBitrate by mutableIntStateOf(64_000)
+    var micUseUdp by mutableStateOf(true)
+    var micTargetHost by mutableStateOf("")
+    var duplexActive by mutableStateOf(false)
+    var adbTunnelEnabled by mutableStateOf(false)
 
     var autoReconnectStartup by mutableStateOf(false)
     var streamSourceMode by mutableStateOf(StreamSourceMode.SystemAudio)
@@ -471,6 +499,18 @@ object Prefs {
     private const val KEY_LP_RG_MODE = "lp_replay_gain_mode"
     private const val KEY_MDNS_ENABLED = "mdns_enabled"
     private const val KEY_LIB_FOLDERS = "library_folder_uris"
+    private const val KEY_MIC_GAIN = "mic_gain_pct"
+    private const val KEY_MIC_MONO = "mic_mono"
+    private const val KEY_MIC_NS = "mic_ns"
+    private const val KEY_MIC_AGC = "mic_agc"
+    private const val KEY_MIC_AEC = "mic_aec"
+    private const val KEY_MIC_VOICE_SRC = "mic_voice_src"
+    private const val KEY_MIC_PORT_7348 = "mic_port_7348"
+    private const val KEY_MIC_CODEC = "mic_codec"
+    private const val KEY_MIC_BITRATE = "mic_bitrate"
+    private const val KEY_MIC_UDP = "mic_use_udp"
+    private const val KEY_MIC_TARGET = "mic_target_host"
+    private const val KEY_ADB_TUNNEL = "adb_tunnel_enabled"
 
     @Volatile private var loaded = false
     private val saveHandler = Handler(Looper.getMainLooper())
@@ -604,6 +644,18 @@ object Prefs {
         (p.getString(KEY_LIB_FOLDERS, "") ?: "").split("\n").map { it.trim() }.filter { it.isNotBlank() }.forEach {
             if (!Bus.libraryFolderUris.contains(it)) Bus.libraryFolderUris.add(it)
         }
+        Bus.micGainPct = p.getInt(KEY_MIC_GAIN, 100).coerceIn(0, 200)
+        Bus.micMono = p.getBoolean(KEY_MIC_MONO, true)
+        Bus.micNoiseSuppress = p.getBoolean(KEY_MIC_NS, true)
+        Bus.micAgc = p.getBoolean(KEY_MIC_AGC, true)
+        Bus.micEchoCancel = p.getBoolean(KEY_MIC_AEC, true)
+        Bus.micUseVoiceSource = p.getBoolean(KEY_MIC_VOICE_SRC, true)
+        Bus.micUsePort7348 = p.getBoolean(KEY_MIC_PORT_7348, true)
+        Bus.micCodec = runCatching { CodecMode.valueOf(p.getString(KEY_MIC_CODEC, "OPUS")!!) }.getOrDefault(CodecMode.OPUS)
+        Bus.micBitrate = p.getInt(KEY_MIC_BITRATE, 64_000).coerceIn(24_000, 256_000)
+        Bus.micUseUdp = p.getBoolean(KEY_MIC_UDP, true)
+        Bus.micTargetHost = p.getString(KEY_MIC_TARGET, "") ?: ""
+        Bus.adbTunnelEnabled = p.getBoolean(KEY_ADB_TUNNEL, false)
     }
 
     fun save(ctx: Context) {
@@ -679,6 +731,18 @@ object Prefs {
         p.putString(KEY_LOCAL_OUT_TARGET, Bus.localOutputTarget.name)
         p.putBoolean(KEY_MDNS_ENABLED, Bus.mdnsEnabled)
         p.putString(KEY_LIB_FOLDERS, Bus.libraryFolderUris.joinToString("\n"))
+        p.putInt(KEY_MIC_GAIN, Bus.micGainPct)
+        p.putBoolean(KEY_MIC_MONO, Bus.micMono)
+        p.putBoolean(KEY_MIC_NS, Bus.micNoiseSuppress)
+        p.putBoolean(KEY_MIC_AGC, Bus.micAgc)
+        p.putBoolean(KEY_MIC_AEC, Bus.micEchoCancel)
+        p.putBoolean(KEY_MIC_VOICE_SRC, Bus.micUseVoiceSource)
+        p.putBoolean(KEY_MIC_PORT_7348, Bus.micUsePort7348)
+        p.putString(KEY_MIC_CODEC, Bus.micCodec.name)
+        p.putInt(KEY_MIC_BITRATE, Bus.micBitrate)
+        p.putBoolean(KEY_MIC_UDP, Bus.micUseUdp)
+        p.putString(KEY_MIC_TARGET, Bus.micTargetHost)
+        p.putBoolean(KEY_ADB_TUNNEL, Bus.adbTunnelEnabled)
         p.apply()
     }
 

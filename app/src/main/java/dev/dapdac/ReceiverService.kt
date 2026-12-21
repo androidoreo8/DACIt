@@ -486,6 +486,14 @@ class ReceiverService : Service() {
             )
             udpReceiver = udpRx
             thread(name = "rx-udp") { try { udpRx.startLoop() } catch (t: Throwable) { logCrash(this@ReceiverService, t) } }
+            thread(name = "rx-rtt-ping", isDaemon = true) {
+                while (running && !destroying) {
+                    try { Thread.sleep(2000L) } catch (_: InterruptedException) { break }
+                    if (activeNetStreams.get() > 0 && commandOutputs.isNotEmpty()) {
+                        enqueueBytes(ControlEnvelope.encodePing(System.nanoTime()))
+                    }
+                }
+            }
         } else {
             updateNotification(force = true)
         }
@@ -784,6 +792,16 @@ class ReceiverService : Service() {
                 val sync = ControlEnvelope.decodeClockSync(payload) ?: return
                 Bus.rxDriftPpm = sync.targetDriftPpm
             }
+            EXT_CODEC_CONFIG -> {
+                val cfg = ControlEnvelope.decodeCodecConfig(payload) ?: return
+                udpReceiver?.injectExternalCodecConfig(cfg)
+            }
+            EXT_PONG -> {
+                val pair = ControlEnvelope.decodePong(payload) ?: return
+                val rttMs = ((System.nanoTime() - pair.first) / 1_000_000f).coerceIn(0f, 5000f)
+                TelemetryStore.updateRx(rttMs = rttMs)
+                mainHandler.post { Bus.rxRttMs = rttMs }
+            }
         }
     }
 
@@ -972,6 +990,8 @@ class ReceiverService : Service() {
             Bus.rxOn = false; Bus.rxMediaPaused = false; Bus.rxNote = ""; Bus.rxStatus = "Stopped"
             Bus.rxUsbConnected = false; Bus.rxNetClients = 0; Bus.rxHotspotConnected = false; Bus.rxBtConnected = false
             Bus.rxSleepTimerMinutes = 0; Bus.rxSleepDeadlineMs = 0L; Bus.rxTestToneChannel = 0
+            Bus.rxJitterMs = 0f; Bus.rxTargetBufferMs = 0; Bus.rxRttMs = 0f
+            Bus.rxReorderedCount = 0; Bus.rxConcealedFrames = 0; Bus.rxFragDropCount = 0
             Bus.audioInfo = ""
             TelemetryStore.resetRx()
             currentAudioSummary = ""

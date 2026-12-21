@@ -151,6 +151,12 @@ fun SenderScreen(act: MainActivity) {
                             modifier = Modifier.testTag("source_usb_pc_bridge_chip"),
                             label = { Text("PC USB Bridge -> RX", maxLines = 1, softWrap = false) }
                         )
+                        FilterChip(
+                            selected = Bus.streamSourceMode == StreamSourceMode.Microphone,
+                            onClick = { Bus.streamSourceMode = StreamSourceMode.Microphone },
+                            modifier = Modifier.testTag("source_microphone_chip"),
+                            label = { Text("Microphone", maxLines = 1, softWrap = false) }
+                        )
                     }
                     if (Bus.streamSourceMode == StreamSourceMode.LocalPlayer) {
                         Row(
@@ -178,9 +184,25 @@ fun SenderScreen(act: MainActivity) {
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    } else if (Bus.streamSourceMode == StreamSourceMode.Microphone) {
+                        Text(
+                            "Streams your phone microphone directly to a PC or another DACIt Receiver without MediaProjection.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
+        }
+
+        if (Bus.streamSourceMode == StreamSourceMode.Microphone) {
+            item(key = "tx_mic_settings") {
+                MicSettingsCard(act = act, showStandaloneUplinkButton = false)
+            }
+        }
+
+        item(key = "tx_adb_tunnel") {
+            AdbTunnelCard(act = act)
         }
 
         item(key = "tx_presets") {
@@ -613,6 +635,7 @@ fun SenderScreen(act: MainActivity) {
                         val filterDesc = when (Bus.streamSourceMode) {
                             StreamSourceMode.LocalPlayer -> "Bit-Perfect Local Queue"
                             StreamSourceMode.UsbPcBridge -> "Windows PC USB AOA Bridge"
+                            StreamSourceMode.Microphone -> "Microphone (${if (Bus.micMono) "Mono" else "Stereo"} · ${Bus.micCodec.name})"
                             StreamSourceMode.SystemAudio -> buildString {
                                 append(if (Bus.captureMediaOnly) "Music only" else "Media + Games")
                                 if (Bus.capturePackages.isNotEmpty()) append(" (${Bus.capturePackages.size} apps)")

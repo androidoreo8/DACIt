@@ -25,7 +25,13 @@ data class AudioTelemetrySnapshot(
     val bitPerfectTier: BitPerfectTier = BitPerfectTier.NON_BIT_PERFECT,
     val bitPerfectReason: String = "",
     val bufferMs: Int = 0,
-    val underrunCount: Int = 0
+    val underrunCount: Int = 0,
+    val jitterMs: Float = 0f,
+    val targetBufferMs: Int = 0,
+    val rttMs: Float = 0f,
+    val reorderedCount: Int = 0,
+    val concealedFrames: Int = 0,
+    val fragDropCount: Int = 0
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -38,7 +44,13 @@ data class AudioTelemetrySnapshot(
             bitPerfectTier == other.bitPerfectTier &&
             bitPerfectReason == other.bitPerfectReason &&
             bufferMs == other.bufferMs &&
-            underrunCount == other.underrunCount
+            underrunCount == other.underrunCount &&
+            jitterMs == other.jitterMs &&
+            targetBufferMs == other.targetBufferMs &&
+            rttMs == other.rttMs &&
+            reorderedCount == other.reorderedCount &&
+            concealedFrames == other.concealedFrames &&
+            fragDropCount == other.fragDropCount
     }
 
     override fun hashCode(): Int {
@@ -51,6 +63,12 @@ data class AudioTelemetrySnapshot(
         result = 31 * result + bitPerfectReason.hashCode()
         result = 31 * result + bufferMs
         result = 31 * result + underrunCount
+        result = 31 * result + jitterMs.hashCode()
+        result = 31 * result + targetBufferMs
+        result = 31 * result + rttMs.hashCode()
+        result = 31 * result + reorderedCount
+        result = 31 * result + concealedFrames
+        result = 31 * result + fragDropCount
         return result
     }
 }
@@ -87,6 +105,9 @@ object TelemetryStore {
     private val _txTelemetry = MutableStateFlow(AudioTelemetrySnapshot())
     val txTelemetry: StateFlow<AudioTelemetrySnapshot> = _txTelemetry.asStateFlow()
 
+    private val _micTelemetry = MutableStateFlow(AudioTelemetrySnapshot())
+    val micTelemetry: StateFlow<AudioTelemetrySnapshot> = _micTelemetry.asStateFlow()
+
     private val _rxNowPlaying = MutableStateFlow(NowPlayingSnapshot())
     val rxNowPlaying: StateFlow<NowPlayingSnapshot> = _rxNowPlaying.asStateFlow()
 
@@ -114,7 +135,13 @@ object TelemetryStore {
         bitPerfectTier: BitPerfectTier = _rxTelemetry.value.bitPerfectTier,
         bitPerfectReason: String = _rxTelemetry.value.bitPerfectReason,
         bufferMs: Int = _rxTelemetry.value.bufferMs,
-        underrunCount: Int = _rxTelemetry.value.underrunCount
+        underrunCount: Int = _rxTelemetry.value.underrunCount,
+        jitterMs: Float = _rxTelemetry.value.jitterMs,
+        targetBufferMs: Int = _rxTelemetry.value.targetBufferMs,
+        rttMs: Float = _rxTelemetry.value.rttMs,
+        reorderedCount: Int = _rxTelemetry.value.reorderedCount,
+        concealedFrames: Int = _rxTelemetry.value.concealedFrames,
+        fragDropCount: Int = _rxTelemetry.value.fragDropCount
     ) {
         _rxTelemetry.value = AudioTelemetrySnapshot(
             level = level,
@@ -125,7 +152,13 @@ object TelemetryStore {
             bitPerfectTier = bitPerfectTier,
             bitPerfectReason = bitPerfectReason,
             bufferMs = bufferMs,
-            underrunCount = underrunCount
+            underrunCount = underrunCount,
+            jitterMs = jitterMs,
+            targetBufferMs = targetBufferMs,
+            rttMs = rttMs,
+            reorderedCount = reorderedCount,
+            concealedFrames = concealedFrames,
+            fragDropCount = fragDropCount
         )
     }
 
@@ -143,7 +176,8 @@ object TelemetryStore {
         bitPerfectTier: BitPerfectTier = _txTelemetry.value.bitPerfectTier,
         bitPerfectReason: String = _txTelemetry.value.bitPerfectReason,
         bufferMs: Int = _txTelemetry.value.bufferMs,
-        underrunCount: Int = _txTelemetry.value.underrunCount
+        underrunCount: Int = _txTelemetry.value.underrunCount,
+        rttMs: Float = _txTelemetry.value.rttMs
     ) {
         _txTelemetry.value = AudioTelemetrySnapshot(
             level = level,
@@ -154,7 +188,8 @@ object TelemetryStore {
             bitPerfectTier = bitPerfectTier,
             bitPerfectReason = bitPerfectReason,
             bufferMs = bufferMs,
-            underrunCount = underrunCount
+            underrunCount = underrunCount,
+            rttMs = rttMs
         )
     }
 
@@ -162,6 +197,28 @@ object TelemetryStore {
         _txTelemetry.value = AudioTelemetrySnapshot()
         _txNowPlaying.value = NowPlayingSnapshot()
         _txSignalPath.value = SignalPathPayload()
+    }
+
+    fun updateMic(
+        level: Float = _micTelemetry.value.level,
+        kbps: Int = _micTelemetry.value.kbps,
+        info: String = _micTelemetry.value.info,
+        waveform: FloatArray = _micTelemetry.value.waveform,
+        bufferMs: Int = _micTelemetry.value.bufferMs,
+        rttMs: Float = _micTelemetry.value.rttMs
+    ) {
+        _micTelemetry.value = AudioTelemetrySnapshot(
+            level = level,
+            kbps = kbps,
+            info = info,
+            waveform = waveform,
+            bufferMs = bufferMs,
+            rttMs = rttMs
+        )
+    }
+
+    fun resetMic() {
+        _micTelemetry.value = AudioTelemetrySnapshot()
     }
 
     fun publishTxSignalPath(path: SignalPathPayload) {

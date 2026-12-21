@@ -141,6 +141,14 @@ fun ReceiverScreen(act: MainActivity) {
             RxAudioTelemetryCard(title = "Playback telemetry")
         }
 
+        item(key = "rx_duplex_relay") {
+            DuplexRelayCard(act = act)
+        }
+
+        item(key = "rx_adb_tunnel") {
+            AdbTunnelCard(act = act)
+        }
+
         if (Bus.rxSources.isNotEmpty()) {
             item(key = "rx_source_mixer") {
                 DacCard(modifier = Modifier.testTag("rx_mixer_card")) {

@@ -137,25 +137,31 @@ class SenderService : Service() {
             val sourceMode = when {
                 srcModeStr == StreamSourceMode.UsbPcBridge.name -> StreamSourceMode.UsbPcBridge
                 srcModeStr == StreamSourceMode.LocalPlayer.name -> StreamSourceMode.LocalPlayer
+                srcModeStr == StreamSourceMode.Microphone.name -> StreamSourceMode.Microphone
                 srcModeStr == StreamSourceMode.SystemAudio.name -> StreamSourceMode.SystemAudio
                 Bus.streamSourceMode == StreamSourceMode.UsbPcBridge -> StreamSourceMode.UsbPcBridge
+                Bus.streamSourceMode == StreamSourceMode.Microphone -> StreamSourceMode.Microphone
                 hasExternalSource || Bus.streamSourceMode == StreamSourceMode.LocalPlayer -> StreamSourceMode.LocalPlayer
                 else -> StreamSourceMode.SystemAudio
             }
             activeSourceMode = sourceMode
 
-            val fgsType = if (sourceMode == StreamSourceMode.SystemAudio) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            val fgsType = when (sourceMode) {
+                StreamSourceMode.SystemAudio -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                StreamSourceMode.Microphone -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                else -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
             }
             startForeground(1, buildNotification(sourceMode), fgsType)
 
-            if (sourceMode == StreamSourceMode.SystemAudio &&
+            if ((sourceMode == StreamSourceMode.SystemAudio || sourceMode == StreamSourceMode.Microphone) &&
                 checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
             ) {
                 refreshPermissionState(this)
-                Bus.txStatus = "Audio capture permission required"
+                Bus.txStatus = if (sourceMode == StreamSourceMode.Microphone) {
+                    "Microphone permission required"
+                } else {
+                    "Audio capture permission required"
+                }
                 Bus.txOn = false
                 stopSelf()
                 return START_NOT_STICKY
@@ -258,6 +264,7 @@ class SenderService : Service() {
         val srcTag = when (sourceMode) {
             StreamSourceMode.LocalPlayer -> "Bit-Perfect Player"
             StreamSourceMode.UsbPcBridge -> "PC USB Bridge"
+            StreamSourceMode.Microphone -> "Microphone"
             StreamSourceMode.SystemAudio -> "System Audio"
         }
         val sub = Bus.txStatus.ifBlank { "Streaming $srcTag" }
@@ -534,13 +541,18 @@ class SenderService : Service() {
         val extSource = DacItEngine.externalPcmSource
         val isUsbBridge = sourceMode == StreamSourceMode.UsbPcBridge && extSource == null
         val isLocalPlayer = sourceMode == StreamSourceMode.LocalPlayer && extSource == null
+        val isMicrophone = sourceMode == StreamSourceMode.Microphone && extSource == null
+        val targetAudioPort = if (isMicrophone && Bus.micUsePort7348) MIC_PORT else PORT
 
         var rate: Int
+        var streamCh = 2
         var rec: AudioRecord? = null
         var recEncoding = AudioFormat.ENCODING_PCM_16BIT
         val requestedCodec: CodecMode
         val wireEncoding: Int
         var encoder: AudioStreamEncoder? = null
+        var openedMic: MicCaptureEngine.OpenedMic? = null
+        val micEngine = if (isMicrophone) MicCaptureEngine(this) else null
 
         var bridgePfd: ParcelFileDescriptor? = null
         var bridgeDemux: FramedDemuxResult? = null
@@ -620,6 +632,28 @@ class SenderService : Service() {
                     else -> ENC_PCM_16
                 }
             }
+            isMicrophone -> {
+                val micCfg = MicCaptureEngine.MicSessionConfig(
+                    requestedCodec = Bus.micCodec,
+                    sampleRate = if (Bus.micCodec == CodecMode.OPUS) 48000 else requestedRate.coerceAtMost(48000),
+                    channels = if (Bus.micMono) 1 else 2,
+                    bitrate = Bus.micBitrate,
+                    useVoiceSource = Bus.micUseVoiceSource || Bus.rxOn,
+                    echoCancel = Bus.micEchoCancel || Bus.rxOn,
+                    noiseSuppress = Bus.micNoiseSuppress,
+                    agc = Bus.micAgc
+                )
+                val opened = micEngine!!.open(micCfg)
+                openedMic = opened
+                rate = opened.sampleRate
+                streamCh = opened.channels
+                requestedCodec = when (opened.wireEncoding) {
+                    ENC_OPUS -> CodecMode.OPUS
+                    ENC_AAC -> CodecMode.AAC
+                    else -> CodecMode.PCM
+                }
+                wireEncoding = opened.wireEncoding
+            }
             isLocalPlayer -> {
                 val (localRate, localWireEnc, localCodec) = LocalPlayerEngine.desiredWireFormat()
                 requestedCodec = localCodec
@@ -682,7 +716,7 @@ class SenderService : Service() {
         val headerBytes = ByteBuffer.allocate(16)
             .putInt(if (useFramedMux) MAGIC_FRAMED else MAGIC)
             .putInt(rate)
-            .putInt(2)
+            .putInt(streamCh)
             .putInt(wireEncoding)
             .array()
 
@@ -741,10 +775,17 @@ class SenderService : Service() {
                             } catch (_: Throwable) {}
 
                             if (useUdp) {
-                                val udpOut = UdpAudioOutputStream(InetAddress.getByName(host), PORT, net)
+                                val udpOut = UdpAudioOutputStream(
+                                    host = InetAddress.getByName(host),
+                                    port = targetAudioPort,
+                                    network = net,
+                                    onCodecConfig = { csdCfg ->
+                                        fo.broadcastExtFrame(ControlEnvelope.encodeCodecConfig(csdCfg))
+                                    }
+                                )
                                 fo.addSink(host, headerBytes, udpOut, cmdOut, udpOut, cs, null, cmdIn)
                             } else {
-                                val s = if (net != null) net.socketFactory.createSocket(host, PORT) else Socket(host, PORT)
+                                val s = if (net != null) net.socketFactory.createSocket(host, targetAudioPort) else Socket(host, targetAudioPort)
                                 s.tcpNoDelay = true
                                 fo.addSink(host, headerBytes, s.getOutputStream(), cmdOut, s, cs, s.getInputStream(), cmdIn)
                             }
@@ -792,6 +833,7 @@ class SenderService : Service() {
             val protoTag = if (useUdp) "UDP" else transport.name
             val modeSuffix = when {
                 isUsbBridge -> " · PC USB Bridge"
+                isMicrophone -> " · Mic (:${targetAudioPort})"
                 isLocalPlayer || extSource != null -> " · Bit-Perfect Player"
                 else -> ""
             }
@@ -826,6 +868,26 @@ class SenderService : Service() {
                     fo = fo,
                     codecName = codecName,
                     protoTag = protoTag
+                )
+            } else if (isMicrophone && openedMic != null && micEngine != null) {
+                Bus.txStatus = baseTxStatus
+                updateNotification(force = true)
+                TelemetryStore.updateTx(
+                    bitPerfectTier = BitPerfectTier.NON_BIT_PERFECT,
+                    bitPerfectReason = "Live Microphone (${formatRateKHz(rate)} · ${if (streamCh == 1) "Mono" else "Stereo"})"
+                )
+                micEngine.pump(
+                    mic = openedMic,
+                    codecLabel = codecName,
+                    protoLabel = protoTag,
+                    isAlive = { running && !destroying && fo.sinkCount() > 0 },
+                    isMuted = { Bus.micMuted || Bus.mute },
+                    gainPct = { Bus.micGainPct },
+                    emitBytes = { bytes, len -> fo.broadcastAudio(bytes, len) },
+                    onStatusLine = { line ->
+                        Bus.senderInfo = line
+                        TelemetryStore.updateTx(info = line)
+                    }
                 )
             } else if (isLocalPlayer) {
                 Bus.txStatus = baseTxStatus
@@ -904,6 +966,7 @@ class SenderService : Service() {
             usbBridgeOut = null
             try { bridgeDemux?.close() } catch (_: Throwable) {}
             try { bridgePfd?.close() } catch (_: Throwable) {}
+            try { openedMic?.close() } catch (_: Throwable) {}
             encoder?.close()
             fo.closeAll(sendShutdown = false)
             fanout = null

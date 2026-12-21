@@ -142,7 +142,7 @@ public static class WasapiEngine
         return supported;
     }
 
-    public static WasapiLoopbackCapture OpenLoopbackCapture(string? renderDeviceId, int targetRateHz)
+    public static WasapiLoopbackCapture OpenLoopbackCapture(string? renderDeviceId, int targetRateHz, int bufferDurationMs = 20)
     {
         EnsureComMta();
         var dev = ResolveEndpoint(renderDeviceId, EDataFlow.eRender)
@@ -150,6 +150,7 @@ public static class WasapiEngine
         var iid = IID_IAudioClient;
         dev.Activate(ref iid, CLSCTX_ALL, IntPtr.Zero, out var obj);
         var client = (IAudioClient)obj;
+        long hnsBuf = Math.Clamp(bufferDurationMs, 10, 200) * 10_000L;
 
         var requested = MakePcmFormat(targetRateHz, 2, 32, floatPcm: true);
         IntPtr fmtMem = Marshal.AllocHGlobal(Marshal.SizeOf<WaveFormatExtensible>());
@@ -158,7 +159,7 @@ public static class WasapiEngine
             Marshal.StructureToPtr(requested, fmtMem, false);
             Guid sess = Guid.Empty;
             uint flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            int hr = client.Initialize(AUDCLNT_SHAREMODE.SHARED, flags, 200_000, 0, fmtMem, ref sess);
+            int hr = client.Initialize(AUDCLNT_SHAREMODE.SHARED, flags, hnsBuf, 0, fmtMem, ref sess);
             if (hr != 0)
             {
                 // Retry without AUTOCONVERT using device native mix format
@@ -202,7 +203,7 @@ public static class WasapiEngine
         }
     }
 
-    public static WasapiRenderer OpenRenderer(string? renderDeviceId, int sampleRate, int channels, bool exclusive, int bits = 32, bool isFloat = true)
+    public static WasapiRenderer OpenRenderer(string? renderDeviceId, int sampleRate, int channels, bool exclusive, int bits = 32, bool isFloat = true, int bufferDurationMs = 40)
     {
         EnsureComMta();
         var dev = ResolveEndpoint(renderDeviceId, EDataFlow.eRender)
@@ -210,6 +211,7 @@ public static class WasapiEngine
         var iid = IID_IAudioClient;
         dev.Activate(ref iid, CLSCTX_ALL, IntPtr.Zero, out var obj);
         var client = (IAudioClient)obj;
+        long hnsBuf = Math.Clamp(bufferDurationMs, 10, 400) * 10_000L;
 
         var mode = exclusive ? AUDCLNT_SHAREMODE.EXCLUSIVE : AUDCLNT_SHAREMODE.SHARED;
         var fmt = MakePcmFormat(sampleRate, (ushort)channels, (ushort)(exclusive ? 24 : bits), floatPcm: !exclusive && isFloat);
@@ -223,7 +225,7 @@ public static class WasapiEngine
             Marshal.StructureToPtr(fmt, mem, false);
             Guid sess = Guid.Empty;
             uint flags = exclusive ? 0u : (AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY);
-            int hr = client.Initialize(mode, flags, exclusive ? 250_000 : 400_000, 0, mem, ref sess);
+            int hr = client.Initialize(mode, flags, hnsBuf, 0, mem, ref sess);
             if (hr != 0 && exclusive)
             {
                 // Fallback to 16-bit exclusive or shared
@@ -231,7 +233,7 @@ public static class WasapiEngine
                 Marshal.StructureToPtr(fmt, mem, false);
                 actualBits = 16;
                 actualFloat = false;
-                hr = client.Initialize(AUDCLNT_SHAREMODE.EXCLUSIVE, 0, 250_000, 0, mem, ref sess);
+                hr = client.Initialize(AUDCLNT_SHAREMODE.EXCLUSIVE, 0, hnsBuf, 0, mem, ref sess);
             }
             if (hr != 0)
             {
@@ -240,7 +242,7 @@ public static class WasapiEngine
                 Marshal.StructureToPtr(fmt, mem, false);
                 actualBits = 32;
                 actualFloat = true;
-                hr = client.Initialize(AUDCLNT_SHAREMODE.SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 400_000, 0, mem, ref sess);
+                hr = client.Initialize(AUDCLNT_SHAREMODE.SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, Math.Max(hnsBuf, 200_000L), 0, mem, ref sess);
                 if (hr != 0) throw new COMException("WASAPI Render Initialize failed", hr);
             }
 
