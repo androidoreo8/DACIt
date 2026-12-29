@@ -118,3 +118,7 @@ CI runs automated JUnit 4 + Robolectric unit tests, builds the Android APK (`DAC
 This app is fully AI-generated. Claude Sonnet 5.5 wholly created the 0.1 and 0.2 versions. DeepSeek 4.1 Flash modified, built, and updated on top of version 0.2 for versions 0.3 and 0.4. Google Gemini Hydrogen 4 built Version 5 (final release build before bug reports and suggestions). I do not take credit for programming or writing any code. I am not a programmer, coding student, or anything similar.
 Forks are very much welcome! Suggestions, complaints, and feedback will not be taken too seriously or urgently, sorry.
 If you want to completely copy the source code or assets from this repo, I will not be stopping you, and will not be asking for any kind of credit at all. If anything, feel free! I'd love to see your own implementations and integrations!
+
+## License (Source-Available)
+
+**DACIt** is **source-available** under the [PolyForm Noncommercial License 1.0.0](LICENSE) — **not** OSI-approved open source. Noncommercial use, modification, redistribution, and public or private forks are permitted with required notices. Genuine voluntary donations with no paid or exclusive benefits are permitted; commercial use requires prior written permission. See [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md) for details.
